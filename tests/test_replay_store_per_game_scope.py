@@ -27,8 +27,8 @@ def _seg(
     """Build a Segment with session-time populated.
 
     PTS-time fields default to mirroring session-time (offset 0). The
-    per-game filter only inspects `start_session_time_ns`, so the PTS
-    side doesn't need elaborate setup.
+    per-game filter only inspects session time, so the PTS side doesn't
+    need elaborate setup.
     """
     end_session_time_ns = start_session_time_ns + duration_ns
     return Segment(
@@ -195,6 +195,65 @@ class PerGameScopeFilterTests(unittest.TestCase):
         # excluded.
         self.assertEqual(earliest, 60_000_000_000)
         self.assertEqual(latest, 72_000_000_000)
+
+
+class FirstFrameBeforeGameStartTests(unittest.TestCase):
+    """The game's start time is read just before recording is switched on,
+    so a camera's first recorded frame can be stamped a few ms earlier. Its
+    first segment is still part of the game; leaving it out froze that
+    camera's replay tile on the start of its second segment.
+    """
+
+    GAME_START_NS = 60_000_000_000
+    FIRST_FRAME_NS = GAME_START_NS - 3_000_000
+
+    def setUp(self) -> None:
+        self.idx = SegmentIndex()
+        self.idx.add(_seg(fragment_index=0, start_session_time_ns=16_000_000_000))
+        for i in range(2):
+            self.idx.add(
+                _seg(
+                    fragment_index=10 + i,
+                    start_session_time_ns=self.FIRST_FRAME_NS + i * 4_000_000_000,
+                )
+            )
+        self.store = RecordingSegmentReplayStore(self.idx)
+        self.store.set_current_game_start_session_time(self.GAME_START_NS)
+
+    def test_replay_early_in_the_game_shows_the_first_segment(self) -> None:
+        result = self.store.nearest_frame_location(
+            feed_id="feed_main",
+            session_time_ns=self.GAME_START_NS + 1_000_000_000,
+            recording_state=RecordingState.RECORDING,
+        )
+        assert result is not None
+        self.assertEqual(result.segment.fragment_index, 10)
+        self.assertFalse(result.is_freeze)
+
+    def test_the_strict_lookups_find_it(self) -> None:
+        at_ns = self.GAME_START_NS + 1_000_000_000
+        result = self.store.resolve_session_time(
+            feed_id="feed_main",
+            target_session_time_ns=at_ns,
+            recording_state=RecordingState.RECORDING,
+        )
+        assert result is not None
+        self.assertEqual(result.segment.fragment_index, 10)
+        self.assertEqual(self.store.feeds_with_coverage_at(at_ns), ["feed_main"])
+
+    def test_the_replay_bounds_start_at_its_first_frame(self) -> None:
+        self.assertEqual(
+            self.store.earliest_session_time("feed_main"), self.FIRST_FRAME_NS
+        )
+        earliest, _latest = self.store.available_session_time_range()
+        self.assertEqual(earliest, self.FIRST_FRAME_NS)
+
+    def test_a_segment_ending_at_the_game_start_is_not_part_of_it(self) -> None:
+        self.store.set_current_game_start_session_time(20_000_000_000)
+        self.assertEqual(
+            self.store.earliest_session_time("feed_main"), self.FIRST_FRAME_NS
+        )
+        self.assertEqual(self.store.feeds_with_coverage_at(18_000_000_000), [])
 
 
 if __name__ == "__main__":

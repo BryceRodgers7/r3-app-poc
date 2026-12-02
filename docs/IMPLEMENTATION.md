@@ -540,6 +540,10 @@ in this exact order:
    `replay_store.set_current_game_start_session_time(game_start_ns)`.
    For resume continuation this is the crashed game's earliest start
    so pre-crash segments stay visible; for a fresh game it's "now".
+   A segment is in the game if it **ends after** that value. "Now" is
+   read before step 3 takes effect, yet a camera's first frame can be
+   stamped a few ms earlier; filtering on the segment's start dropped
+   that camera's whole first segment and froze its replay tile.
 5. **Open the play.** `play_manager.start_game(session_id,
    game_subdir, play_start_ns)`. Play #1 for a fresh game;
    `max(existing) + 1` on resume (the auto-close from

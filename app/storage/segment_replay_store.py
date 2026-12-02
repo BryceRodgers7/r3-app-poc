@@ -108,14 +108,14 @@ class RecordingSegmentReplayStore:
     def __init__(self, segment_index: SegmentIndex) -> None:
         self._index = segment_index
         # Phase 7.B-ext: per-game scoping. When set, all session-time
-        # queries exclude segments whose `start_session_time_ns` is
-        # before this value. The coordinator sets this on each Start
-        # press of "Start game recording" so timing surfaces (rewind
-        # bounds, status-bar coverage range, "behind live" counter)
-        # reflect the current game only — not segments left over in
-        # the index from a prior Stop/Start cycle within the same
-        # session. None = include all segments (fresh-session path,
-        # tests, ad-hoc tooling).
+        # queries exclude segments that ended at or before this value
+        # (`_segment_in_current_game`). The coordinator sets this on
+        # each Start press of "Start game recording" so timing surfaces
+        # (rewind bounds, status-bar coverage range, "behind live"
+        # counter) reflect the current game only — not segments left
+        # over in the index from a prior Stop/Start cycle within the
+        # same session. None = include all segments (fresh-session
+        # path, tests, ad-hoc tooling).
         self._current_game_start_session_time_ns: int | None = None
 
     def is_replay_available(self, *, recording_state: RecordingState) -> bool:
@@ -124,7 +124,7 @@ class RecordingSegmentReplayStore:
     def set_current_game_start_session_time(
         self, session_time_ns: int | None
     ) -> None:
-        """Scope subsequent session-time queries to segments at or after `session_time_ns`.
+        """Scope subsequent session-time queries to the game starting at `session_time_ns`.
 
         Pass `None` to clear the filter (after Stop, between games — the
         recording-state gate keeps queries idle anyway, but clearing
@@ -134,15 +134,19 @@ class RecordingSegmentReplayStore:
         self._current_game_start_session_time_ns = session_time_ns
 
     def _segment_in_current_game(self, segment: Segment) -> bool:
-        """Per-game filter applied to every session-time query."""
+        """Per-game filter applied to every session-time query.
+
+        A segment belongs to the game if it *ends* after the game's start.
+        Its start can't be used: the game start is read just before the
+        cameras are switched to recording, and a camera's first frame can
+        be stamped a few ms earlier than that. Games don't overlap, so an
+        earlier game's last segment has already ended.
+        """
         if self._current_game_start_session_time_ns is None:
             return True
-        if segment.start_session_time_ns is None:
+        if segment.end_session_time_ns is None:
             return False
-        return (
-            segment.start_session_time_ns
-            >= self._current_game_start_session_time_ns
-        )
+        return segment.end_session_time_ns > self._current_game_start_session_time_ns
 
     def resolve(
         self,
