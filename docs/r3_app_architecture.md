@@ -3370,6 +3370,10 @@ Three follow-on changes after 14.F. None touch the GStreamer or recording paths.
 
 `_resume_or_hold` centralizes the decision and only resumes when the gesture left the controller in PAUSED, so a rejected/degraded step never spuriously plays. The Rewind button is unaffected (it already pauses at the clip-start fence). See `IMPLEMENTATION.md` §11.5–§11.6 for the implementation reference and `app_settings.toml.example` for the config.
 
+### 14.H — Jog wheel replaced by inch buttons ✅
+
+The referee jog wheel (14.F, 14.G) was removed. In its place are "inch" buttons that play frame by frame at ±2, 3, 5, 8 and 10 frames per second until another video control is clicked. Earlier mentions of the wheel in this section describe what shipped then. See `window-requirements.md` §Referee and `IMPLEMENTATION.md` §11.6.
+
 ---
 
 # 19. Recommended Implementation Defaults

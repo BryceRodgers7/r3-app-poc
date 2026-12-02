@@ -25,14 +25,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 
 FLASH_MS = 250
 
-# Press acknowledgement color. Reused by the jog wheel so every control
-# in the rail answers a touch the same way.
+# Press acknowledgement color. Reused by the seek bar so every control
+# on the window answers a touch the same way.
 PRESS_FEEDBACK_COLOR = "#ffd23f"
+
+# Label colors for the states that override a tone's own.
+_ACTIVE_TEXT = "#ffffff"
+_DISABLED_TEXT = "#626b78"
+_FLASH_TEXT = "#14171c"
+
+# Floor for buttons in a column that has to share out the window's height.
+MIN_FLEXIBLE_HEIGHT = 40
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,16 +75,23 @@ def control_button_style(tone: ButtonTone, *, font_px: int) -> str:
         f" font-size: {font_px}px; font-weight: 700; padding: 4px 2px; }}"
         f"QPushButton:hover {{ background-color: {tone.hover}; }}"
         'QPushButton[active="true"] {'
-        " background-color: #1f6feb; color: #ffffff; border-color: #9cc9ff; }"
+        f" background-color: #1f6feb; color: {_ACTIVE_TEXT}; border-color: #9cc9ff; }}"
         "QPushButton:disabled {"
-        " background-color: #22272e; color: #626b78; border-color: #2d333c; }"
+        f" background-color: #22272e; color: {_DISABLED_TEXT}; border-color: #2d333c; }}"
         'QPushButton[active="true"]:disabled {'
-        " background-color: #1f6feb; color: #ffffff; border-color: #9cc9ff; }"
+        f" background-color: #1f6feb; color: {_ACTIVE_TEXT}; border-color: #9cc9ff; }}"
         'QPushButton:pressed, QPushButton[flash="true"],'
         ' QPushButton[flash="true"]:disabled {'
-        f" background-color: {PRESS_FEEDBACK_COLOR}; color: #14171c;"
+        f" background-color: {PRESS_FEEDBACK_COLOR}; color: {_FLASH_TEXT};"
         " border-color: #fff4c2; }"
     )
+
+
+def set_flexible_height(button: QPushButton, preferred: int) -> None:
+    """Let `button` be `preferred` tall when there is room, shorter when not."""
+    button.setMinimumHeight(min(preferred, MIN_FLEXIBLE_HEIGHT))
+    button.setMaximumHeight(preferred)
+    button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
 
 
 class ControlButton(QPushButton):
@@ -127,6 +143,20 @@ class ControlButton(QPushButton):
 
     def is_flashing(self) -> bool:
         return bool(self.property("flash"))
+
+    def text_color(self) -> QColor:
+        """The label color the stylesheet gives the current state.
+
+        For subclasses that paint their own label; the order mirrors
+        `control_button_style`.
+        """
+        if self.isDown() or self.is_flashing():
+            return QColor(_FLASH_TEXT)
+        if self.is_active():
+            return QColor(_ACTIVE_TEXT)
+        if not self.isEnabled():
+            return QColor(_DISABLED_TEXT)
+        return QColor(self._tone.text)
 
     def flash(self) -> None:
         """Light the press flash. Every press calls this; call it directly

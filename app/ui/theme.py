@@ -1,6 +1,6 @@
 """App-wide dark theme.
 
-The custom widgets (control rail, jog wheel, seek bar, video tiles) set
+The custom widgets (control rail, seek bar, video tiles) set
 their own dark colors, but anything left to the platform style —
 QMessageBox, the recovery and post-process dialogs, tooltips, window
 title bars — followed the Windows app theme and came out light on a
@@ -14,7 +14,7 @@ inputs from its own fixed WinUI color table and would ignore most of
 this palette.
 
 The colors are the values the custom widgets already use (see
-`control_button.py`, `review_seek_bar.py`, `jog_wheel.py`).
+`control_button.py`, `review_seek_bar.py`).
 """
 
 from __future__ import annotations

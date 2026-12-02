@@ -112,15 +112,15 @@ disk_budget_mb_s = 200.0
 # setting at construction time, so changing it is config-only — no
 # code change required.
 #
-# Jog-wheel / step-button auto-pause behavior:
-#   jog_wheel_resume_after_release (default true)  — after the jog
-#     wheel settles, resume playback at the rate it had before you
-#     touched it. Set false to stay paused after the wheel settles.
-#     The review seek bar follows this setting too.
+# Seek-bar / step-button auto-pause behavior:
+#   jog_wheel_resume_after_release (default true)  — when you release
+#     the review seek bar, resume playback at the rate it had before
+#     you pressed it. Set false to stay paused. (The key keeps its
+#     name from the jog wheel the bar once shared it with.)
 #   step_button_resume_after_click (default false) — Step ◀ / ▶ stay
 #     paused after a click. Set true to resume at the pre-click rate.
 #   hold_paused_at_clip_start (default true) — overrides the two flags
-#     above: when a jog/step lands at the start of the clip, hold
+#     above: when a seek or step lands at the start of the clip, hold
 #     paused regardless.
 # [replay]
 # frame_step_count = 1

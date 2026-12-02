@@ -162,7 +162,7 @@ class PlaybackController:
         # (see `application_coordinator`). Tests / older callers fall
         # back to the module default.
         self._rewind_ns = max(1, int(rewind_seconds)) * 1_000_000_000
-        # Auto-pause behavior for the referee jog wheel and step
+        # Auto-pause behavior for the referee seek bar and step
         # buttons (see `begin_jog`/`end_jog`/`step_frames_button`).
         # `step_frames` always lands PAUSED; these flags decide whether
         # the gesture *resumes* afterward and whether a clip-start
@@ -220,6 +220,13 @@ class PlaybackController:
         self._frames_bridge = _FramesReadyBridge(self._deliver_replay_frames)
         self._replay_stats_logged_at = time.monotonic()
         self._replay_timer.timeout.connect(self._on_replay_timer_tick)
+        # Inching (`start_inching`): one frame per tick, at the tick rate the
+        # referee picked. Signed frames per second; 0 = not inching. It never
+        # runs at the same time as the replay clock.
+        self._inch_frames_per_second = 0
+        self._inch_timer = QTimer(self.signals)
+        self._inch_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._inch_timer.timeout.connect(self._on_inch_timer_tick)
         self._overlay_timer = QTimer(self.signals)
         self._overlay_timer.setInterval(250)
         self._overlay_timer.timeout.connect(self._on_overlay_timer_tick)
@@ -358,11 +365,7 @@ class PlaybackController:
     def seek_to_session_time(self, target_session_time_ns: int) -> None:
         """Phase 14.C: seek the replay clock to an absolute session-time.
 
-        Phase 14.F: no longer driven by any UI surface (the Phase 14.C
-        scrubber slider was removed; the new jog wheel uses `step_frames`
-        instead). The primitive lives on because Phase 14.D's challenge-
-        lockout tests cover its clip-bounds clamping, and a future
-        absolute-time seek API can route through here. Clamps the target
+        Driven by the referee window's review seek bar. Clamps the target
         against the replayable range (same rule as
         `_resolve_rewind_target_locked`), bounces through SEEKING and
         lands in PAUSED. The operator can then press Play to resume.
@@ -646,8 +649,6 @@ class PlaybackController:
         if not self._replay_actions_allowed():
             self._emit_state("Replay unavailable: start game recording first.")
             return
-        clamped_at_live_edge = False
-        clamped_at_start = False
         with self._lock:
             assert self.replay_state is not None
             current_replay = self.replay_state.state
@@ -658,46 +659,18 @@ class PlaybackController:
                 self._state.error_message = "Replay degraded; step unavailable."
                 self._emit_state()
                 return
-            # Anchor: from LIVE_WHILE_RECORDING (or any state without an
-            # operator playback position yet) snap to latest_replayable
-            # so the first step from live lands at "now − frame_delta
-            # frames". From any active replay state, anchor on the
-            # operator's current position so repeated step clicks
-            # accumulate.
-            if (
-                current_replay == ReplayState.LIVE_WHILE_RECORDING
-                or self._playback_session_time_ns is None
-            ):
-                _, latest = self._replay_store.available_session_time_range()
-                if latest is None:
-                    self._state.error_message = "Replay frame is not available yet."
-                    self._emit_state()
-                    return
-                anchor_session_time_ns = latest
-            else:
-                anchor_session_time_ns = self._playback_session_time_ns
-            target_session_time_ns = (
-                anchor_session_time_ns + frame_delta * self._frame_period_ns
-            )
-            earliest, latest = self._replay_store.available_session_time_range()
-            if latest is not None and target_session_time_ns > latest:
-                target_session_time_ns = latest
-                clamped_at_live_edge = True
-            if earliest is not None and target_session_time_ns < earliest:
-                target_session_time_ns = earliest
-                clamped_at_start = True
-            target_session_time_ns = self._snap_to_recorded_frame_locked(
-                target_session_time_ns
-            )
-            # Phase 14.D: fence-clamp after the range clamp. Step
-            # already lands in PAUSED, so the only change is the
-            # status string differentiating a fence hit from a
-            # boundary hit.
+            anchor_session_time_ns = self._step_anchor_locked(current_replay)
+            if anchor_session_time_ns is None:
+                self._state.error_message = "Replay frame is not available yet."
+                self._emit_state()
+                return
             (
                 target_session_time_ns,
                 fence_low,
                 fence_high,
-            ) = self._apply_clip_bounds_locked(target_session_time_ns)
+                clamped_at_live_edge,
+                clamped_at_start,
+            ) = self._step_target_locked(anchor_session_time_ns, frame_delta)
             # Bounce the FSM to PAUSED. LIVE_WHILE_RECORDING / SEEKING /
             # REPLAYING / SLOW_MOTION → PAUSED is allowed directly per
             # `_REPLAY_TRANSITIONS`; PAUSED → PAUSED is a no-op handled
@@ -721,6 +694,172 @@ class PlaybackController:
         else:
             sign = "+" if frame_delta > 0 else "-"
             self._emit_state(f"Step {sign}{abs(frame_delta)} frames")
+
+    def _step_anchor_locked(self, current_replay: ReplayState) -> int | None:
+        """The session-time a frame step starts from, or None when there is none.
+
+        From LIVE_WHILE_RECORDING (or any state without an operator playback
+        position yet) that is `latest_replayable`, so the first step from live
+        lands at "now − frame_delta frames". From any active replay state it is
+        the operator's current position, so repeated steps accumulate.
+        """
+        if (
+            current_replay == ReplayState.LIVE_WHILE_RECORDING
+            or self._playback_session_time_ns is None
+        ):
+            _, latest = self._replay_store.available_session_time_range()
+            return latest
+        return self._playback_session_time_ns
+
+    def _step_target_locked(
+        self, anchor_session_time_ns: int, frame_delta: int
+    ) -> tuple[int, bool, bool, bool, bool]:
+        """Where a step of `frame_delta` frames from `anchor` lands.
+
+        Returns `(target_ns, fence_low, fence_high, at_live_edge, at_start)`;
+        the flags say which limit, if any, the step ran into.
+        """
+        target_session_time_ns = (
+            anchor_session_time_ns + frame_delta * self._frame_period_ns
+        )
+        at_live_edge = False
+        at_start = False
+        earliest, latest = self._replay_store.available_session_time_range()
+        if latest is not None and target_session_time_ns > latest:
+            target_session_time_ns = latest
+            at_live_edge = True
+        if earliest is not None and target_session_time_ns < earliest:
+            target_session_time_ns = earliest
+            at_start = True
+        target_session_time_ns = self._snap_to_recorded_frame_locked(
+            target_session_time_ns
+        )
+        # Phase 14.D: fence-clamp after the range clamp.
+        (
+            target_session_time_ns,
+            fence_low,
+            fence_high,
+        ) = self._apply_clip_bounds_locked(target_session_time_ns)
+        return target_session_time_ns, fence_low, fence_high, at_live_edge, at_start
+
+    # ------------------------------------------------------------------
+    # Inching: continuous single-frame stepping
+    # ------------------------------------------------------------------
+
+    def start_inching(self, frames_per_second: int) -> None:
+        """Play one recorded frame at a time, `|frames_per_second|` a second.
+
+        Positive plays forward, negative backward. The first frame is stepped
+        at once. It then runs until another transport action takes over (each
+        of them starts or stops the replay clock, which ends it) or it reaches
+        the end of the play in its direction of travel, where it holds paused.
+        The live edge is not an end: going forward it waits there for the next
+        segment, as normal replay does. Asking for the rate already running
+        does nothing.
+        """
+        if getattr(self, "_shutting_down", False):
+            return
+        if frames_per_second == 0:
+            return
+        if self._live_only:
+            self._emit_state("This output is locked to live.")
+            return
+        if not self._replay_actions_allowed():
+            self._emit_state("Replay unavailable: start game recording first.")
+            return
+        with self._lock:
+            assert self.replay_state is not None
+            if frames_per_second == self._inch_frames_per_second:
+                return
+            current_replay = self.replay_state.state
+            if current_replay in {
+                ReplayState.JUMPING_TO_LIVE,
+                ReplayState.REPLAY_DEGRADED,
+            }:
+                self._state.error_message = "Replay degraded; step unavailable."
+                self._emit_state()
+                return
+            anchor_session_time_ns = self._step_anchor_locked(current_replay)
+            if anchor_session_time_ns is None:
+                self._state.error_message = "Replay frame is not available yet."
+                self._emit_state()
+                return
+            # Through PAUSED: every state accepted above can reach it, and it
+            # can reach SLOW_MOTION.
+            self.replay_state.transition_to(ReplayState.PAUSED)
+            self._stop_replay_clock_locked()  # also ends inching at another rate
+            self._playback_rate = 0.0
+            target_session_time_ns, held = self._inch_step_locked(
+                anchor_session_time_ns, frames_per_second
+            )
+            self._playback_session_time_ns = target_session_time_ns
+            if held is None:
+                self.replay_state.transition_to(ReplayState.SLOW_MOTION)
+                self._state.current_playback_mode = PlaybackMode.REPLAY
+                self._inch_frames_per_second = frames_per_second
+                self._inch_timer.start(max(1, round(1000 / abs(frames_per_second))))
+            else:
+                self._state.current_playback_mode = PlaybackMode.PAUSED
+            self._state.error_message = None
+            self._update_state_timestamps_locked()
+        self._render_at_session_time_ns(target_session_time_ns)
+        self._emit_state(held or f"Inching {frames_per_second:+d} frames/s")
+
+    def _inch_step_locked(
+        self, anchor_session_time_ns: int, frames_per_second: int
+    ) -> tuple[int, str | None]:
+        """One frame in the direction of travel.
+
+        Returns `(target_ns, held)`; `held` is the status message when the
+        step ran into the end of what can be shown that way, else None.
+        """
+        direction = 1 if frames_per_second > 0 else -1
+        target, fence_low, fence_high, _at_live_edge, at_start = (
+            self._step_target_locked(anchor_session_time_ns, direction)
+        )
+        if direction > 0 and fence_high:
+            return target, "Held at end of play (challenge)"
+        if direction < 0 and fence_low:
+            return target, "Held at start of play (challenge)"
+        if direction < 0 and at_start:
+            return target, "Step held at start of recording"
+        return target, None
+
+    def _on_inch_timer_tick(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        with self._lock:
+            frames_per_second = self._inch_frames_per_second
+            if not frames_per_second or self._playback_session_time_ns is None:
+                return
+            target_session_time_ns, held = self._inch_step_locked(
+                self._playback_session_time_ns, frames_per_second
+            )
+            self._playback_session_time_ns = target_session_time_ns
+            self._state.error_message = None
+            if held is not None:
+                assert self.replay_state is not None
+                self.replay_state.transition_to(ReplayState.PAUSED)
+                self._state.current_playback_mode = PlaybackMode.PAUSED
+                self._stop_inch_locked()
+            self._update_state_timestamps_locked()
+        if held is None:
+            # Like free-running replay: workers decode, the UI thread only shows.
+            self._submit_replay_frames(target_session_time_ns)
+        else:
+            self._render_at_session_time_ns(target_session_time_ns)
+        self._emit_state(held)
+
+    def _stop_inch_locked(self) -> None:
+        if not getattr(self, "_inch_frames_per_second", 0):
+            return
+        self._inch_frames_per_second = 0
+        self._state.inch_frames_per_second = 0
+        self._inch_timer.stop()
+        # As when the replay clock stops: frames still being decoded are stale.
+        self._replay_epoch += 1
+        for worker in self._replay_workers.values():
+            worker.cancel()
 
     def _snap_to_recorded_frame_locked(self, session_time_ns: int) -> int:
         """Move a step target onto the nearest recorded frame of the first feed.
@@ -754,18 +893,16 @@ class PlaybackController:
         return session_time_ns
 
     # ------------------------------------------------------------------
-    # Jog-wheel gesture lifecycle + auto-resume policy
+    # Seek-bar gesture lifecycle + auto-resume policy
     # ------------------------------------------------------------------
 
     def begin_jog(self) -> None:
-        """Mark the start of a jog-wheel gesture.
+        """Mark the start of a seek-bar drag.
 
-        Captures the playback rate at the instant the referee touches
-        the wheel — before the per-degree `step_frames` calls force the
-        clock to PAUSED — so `end_jog` can restore it. Idempotent for
-        the duration of a gesture: the widget only fires this once per
-        engagement (a re-grab mid-coast does not re-capture), so a
-        gesture that started from REPLAY 0.5× resumes at 0.5×, not 0.
+        Captures the playback rate at the instant the referee presses the
+        bar — before the seeks force the clock to PAUSED — so `end_jog`
+        can restore it. A drag that started from REPLAY 0.5× resumes at
+        0.5×, not 0. Inching counts as rate 0: it stays stopped.
         """
         if getattr(self, "_shutting_down", False):
             return
@@ -776,12 +913,12 @@ class PlaybackController:
             self._pre_jog_rate = self._playback_rate
 
     def end_jog(self) -> None:
-        """Jog-wheel gesture fully settled (released + inertia stopped).
+        """Seek-bar drag released.
 
-        Resumes at the pre-jog rate when `jog_wheel_resume_after_release`
-        is on, unless `hold_paused_at_clip_start` applies. A no-op when
-        no gesture is active (e.g. the wheel was disabled mid-gesture by
-        a challenge ending)."""
+        Resumes at the pre-drag rate when `jog_wheel_resume_after_release`
+        is on (the key keeps its name from the removed jog wheel), unless
+        `hold_paused_at_clip_start` applies. A no-op when no gesture is
+        active (e.g. the bar was disabled mid-drag by a challenge ending)."""
         if getattr(self, "_shutting_down", False):
             return
         with self._lock:
@@ -798,8 +935,7 @@ class PlaybackController:
         """Step-button entry point: jog one step, then apply the
         step-button resume policy.
 
-        Mirrors the jog-wheel gesture collapsed into a single click —
-        capture the pre-click rate, step (which lands PAUSED), then
+        Capture the pre-click rate, step (which lands PAUSED), then
         resume only if `step_button_resume_after_click` is on and the
         clip-start hold doesn't override it. The default leaves the
         clock paused, matching the historical Step behavior.
@@ -935,6 +1071,9 @@ class PlaybackController:
         """
         self._shutting_down = True
         self._replay_timer.stop()
+        inch_timer = getattr(self, "_inch_timer", None)
+        if inch_timer is not None:
+            inch_timer.stop()
         self._overlay_timer.stop()
         pool = getattr(self, "_decode_pool", None)
         if pool is not None:
@@ -1155,6 +1294,7 @@ class PlaybackController:
         self._state.ingest_telemetry = self._primary_runtime.get_ingest_telemetry()
 
     def _start_replay_clock_locked(self, playback_pts_ns: int) -> None:
+        self._stop_inch_locked()
         self._replay_clock_anchor_session_time_ns = playback_pts_ns
         self._replay_clock_anchor_monotonic = time.monotonic()
         if self._playback_rate > 0.0 and not self._replay_timer.isActive():
@@ -1162,6 +1302,9 @@ class PlaybackController:
         LOGGER.info("Replay clock started at pts=%dns", playback_pts_ns)
 
     def _stop_replay_clock_locked(self) -> None:
+        # Every transport action comes through here or through
+        # `_start_replay_clock_locked`, so this is where inching ends.
+        self._stop_inch_locked()
         self._replay_clock_anchor_session_time_ns = None
         self._replay_clock_anchor_monotonic = None
         if self._replay_timer.isActive():
@@ -1496,6 +1639,7 @@ class PlaybackController:
             self._state.current_clip_marked = False
         self._state.review_range_ns = self._resolved_clip_bounds_locked()
         self._state.playback_position_ns = self._playback_session_time_ns
+        self._state.inch_frames_per_second = getattr(self, "_inch_frames_per_second", 0)
         if latest_session_time_ns is None:
             self._state.live_lag_behind_replayable_seconds = 0.0
         elif self._session_clock is not None:
@@ -1569,6 +1713,9 @@ class PlaybackController:
         if self._state.current_playback_mode == PlaybackMode.PAUSED:
             return "Capture and recording continue while replay is paused"
         if self._state.current_playback_mode == PlaybackMode.REPLAY:
+            inch = getattr(self, "_inch_frames_per_second", 0)
+            if inch:
+                return f"Inching {inch:+d} frames/s"
             return (
                 f"Viewing approximately {self._state.seconds_behind_live:.0f}s behind live "
                 f"at {self._playback_rate:.2f}x"

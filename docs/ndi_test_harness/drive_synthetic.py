@@ -1,5 +1,4 @@
 """Drive the real app: real windows, real coordinator, synthetic feeds."""
-import math
 import os
 import sys
 import threading
@@ -11,8 +10,7 @@ watchdog = threading.Timer(150, lambda: (print("WATCHDOG", flush=True), os._exit
 watchdog.daemon = True
 watchdog.start()
 
-from PySide6.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -72,28 +70,6 @@ def press(btn, label, win=None):
         total_ms >= 240,
         f"{total_ms:.0f}ms, click blocked {handler_ms:.0f}ms",
     )
-
-
-def jog(wheel, deg):
-    cx, cy, r = wheel.width() / 2, wheel.height() / 2, wheel.width() / 2 - 20
-
-    def ev(kind, a, btns):
-        pos = QPointF(cx + r * math.cos(a), cy - r * math.sin(a))
-        return QMouseEvent(kind, pos, LEFT, btns, Qt.KeyboardModifier.NoModifier)
-
-    a = math.pi / 2
-    wheel.mousePressEvent(ev(QEvent.Type.MouseButtonPress, a, LEFT))
-    engaged = wheel.grab()
-    steps = 12
-    for _ in range(steps):
-        a -= math.radians(deg / steps)
-        wheel.mouseMoveEvent(ev(QEvent.Type.MouseMove, a, LEFT))
-        wait(12)
-    wait(150)
-    wheel.mouseReleaseEvent(
-        ev(QEvent.Type.MouseButtonRelease, a, Qt.MouseButton.NoButton)
-    )
-    return engaged
 
 
 def text_fit(win, name):
@@ -203,7 +179,7 @@ def run():
     wait(3000)
 
     # Challenge: the self-disabling case
-    check("Referee transport disabled pre-challenge", not r.half_speed_button.isEnabled())
+    check("Referee transport disabled pre-challenge", not r.speed_2x_button.isEnabled())
     press(o.challenge_button, "challenge", op)
     wait(600)
     check(
@@ -214,7 +190,7 @@ def run():
     check("Challenge shows blue while disabled", color == "#1f6feb", color)
     check(
         "Referee transport enabled in challenge",
-        r.half_speed_button.isEnabled() and ref.jog_wheel.is_wheel_enabled(),
+        r.speed_2x_button.isEnabled() and ref.inch_controls.button(3).isEnabled(),
     )
     shot(op, "03_challenge_operator")
     shot(ref, "03_challenge_referee")
@@ -224,9 +200,6 @@ def run():
     check("Paused at play start", rate() == 0.0, rate())
     check("Pause button reads Play", "Play" in r.pause_button.text(), r.pause_button.text())
     for btn, expected, label in (
-        (r.half_speed_button, 0.5, "half"),
-        (r.quarter_speed_button, 0.25, "quarter"),
-        (r.eighth_speed_button, 0.125, "eighth"),
         (r.speed_2x_button, 2.0, "double"),
     ):
         press(btn, f"speed_{label}", ref)
@@ -257,25 +230,22 @@ def run():
     press(r.rewind_button, "rewind", ref)
     wait(200)
 
-    # Jog wheel
-    wheel = ref.jog_wheel
-    def amber_pixels(image):
-        return sum(
-            image.pixelColor(x, y).name() == PRESS_FEEDBACK_COLOR
-            for x in range(image.width())
-            for y in range(image.height())
-        )
-
+    # Inch buttons: one frame at a time until another control is used
     t0 = ref._controller.get_playback_session_time_ns()
-    idle = amber_pixels(wheel.grab().toImage())
-    engaged_pixmap = jog(wheel, deg=-90)
-    engaged_pixmap.save("shots/05_jog_engaged.png")
-    engaged = amber_pixels(engaged_pixmap.toImage())
-    wait(400)
+    press(ref.inch_controls.button(8), "inch_forward", ref)
+    wait(600)
     t1 = ref._controller.get_playback_session_time_ns()
-    check("Jog rim amber while engaged", idle == 0 and engaged > 100, f"{idle} -> {engaged} amber px")
-    check("Jog moved replay position", t0 != t1, f"{t0} -> {t1}")
-    check("Rim returns after gesture", amber_pixels(wheel.grab().toImage()) == 0)
+    check("Inching advances replay position", t1 > t0, f"{t0} -> {t1}")
+    check("Running inch rate is lit", ref.inch_controls.button(8).is_active())
+    press(r.pause_button, "inch_pause", ref)
+    wait(150)
+    t2 = ref._controller.get_playback_session_time_ns()
+    wait(400)
+    check(
+        "Pause stops inching",
+        t2 == ref._controller.get_playback_session_time_ns()
+        and not ref.inch_controls.button(8).is_active(),
+    )
 
     # Camera show/hide (per window)
     ribbon, panel = ref.camera_ribbon, ref.video_panel
@@ -320,7 +290,7 @@ def run():
     check("Challenge latch cleared", not o.challenge_button.is_active())
     check(
         "Referee transport greyed again",
-        not r.half_speed_button.isEnabled() and not ref.jog_wheel.is_wheel_enabled(),
+        not r.speed_2x_button.isEnabled() and not ref.inch_controls.button(3).isEnabled(),
     )
     check("No speed button lit after challenge", not any(b.is_active() for b, _ in r._rate_buttons))
 

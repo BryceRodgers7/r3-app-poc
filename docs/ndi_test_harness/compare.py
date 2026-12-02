@@ -90,8 +90,7 @@ def run():
             QTest.mouseClick(o.challenge_button, LEFT)
         wait(800)
         for name, btn in (
-            ("1/2x", r.half_speed_button),
-            ("1/4x", r.quarter_speed_button),
+            ("2x", r.speed_2x_button),
             ("pause", r.pause_button),
             ("step", r.step_forward_button),
         ):
@@ -135,7 +134,7 @@ def wrapper():
         print(f"tree: {REPO}", flush=True)
         for name, n, hz, base_c, peak_c, base_w, peak_w, bad in events:
             print(f"{name:22s} n={n:3d} dark {base_c:.3f}->{peak_c:.3f} bad={bad}", flush=True)
-        for name in ("1/2x", "1/4x", "pause", "step"):
+        for name in ("2x", "pause", "step"):
             values = [v for k, v in clicks if k == name]
             if values:
                 print(f"click {name:6s} median {statistics.median(values):.0f}ms max {max(values):.0f}ms", flush=True)

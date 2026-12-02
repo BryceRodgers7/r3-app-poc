@@ -3,8 +3,8 @@
 These tests lock in the contract:
 
 - `RefereeControlsWidget` owns the replay/review transport. Phase 14.C
-  rebuilt the button set to: Pause, 2x, 1/2x, 1/4x, 1/8x, Rewind,
-  Step ◀/▶. Replay Play and Jump to Live were removed — the operator's
+  rebuilt the button set; it is now Pause, 2x, Rewind,
+  ◀ Step / Step ▶. Replay Play and Jump to Live were removed — the operator's
   Challenge button drives the jump-to-play behavior now.
 - `OperatorControlsWidget` owns the recording transport (Start/Stop
   game, Next Play) and does NOT have the replay transport.
@@ -43,9 +43,6 @@ class RefereeControlsWidgetContractTests(_QtTestCase):
             "pause_button",
             "rewind_button",
             "speed_2x_button",
-            "half_speed_button",
-            "quarter_speed_button",
-            "eighth_speed_button",
             "step_back_button",
             "step_forward_button",
         ):
@@ -84,9 +81,6 @@ class RefereeControlsWidgetContractTests(_QtTestCase):
             controls.pause_button,
             controls.rewind_button,
             controls.speed_2x_button,
-            controls.half_speed_button,
-            controls.quarter_speed_button,
-            controls.eighth_speed_button,
             controls.step_back_button,
             controls.step_forward_button,
         ):
@@ -99,9 +93,6 @@ class RefereeControlsWidgetContractTests(_QtTestCase):
             controls.pause_button,
             controls.rewind_button,
             controls.speed_2x_button,
-            controls.half_speed_button,
-            controls.quarter_speed_button,
-            controls.eighth_speed_button,
             controls.step_back_button,
             controls.step_forward_button,
         ):
@@ -111,9 +102,6 @@ class RefereeControlsWidgetContractTests(_QtTestCase):
             controls.pause_button,
             controls.rewind_button,
             controls.speed_2x_button,
-            controls.half_speed_button,
-            controls.quarter_speed_button,
-            controls.eighth_speed_button,
             controls.step_back_button,
             controls.step_forward_button,
         ):
@@ -135,9 +123,6 @@ class OperatorControlsWidgetContractTests(_QtTestCase):
             "pause_button",
             "rewind_button",
             "speed_2x_button",
-            "half_speed_button",
-            "quarter_speed_button",
-            "eighth_speed_button",
             "step_back_button",
             "step_forward_button",
         ):
@@ -148,7 +133,6 @@ class OperatorControlsWidgetContractTests(_QtTestCase):
         self.assertFalse(hasattr(controls, "pause_requested"))
         self.assertFalse(hasattr(controls, "rewind_requested"))
         self.assertFalse(hasattr(controls, "speed_2x_requested"))
-        self.assertFalse(hasattr(controls, "eighth_speed_requested"))
         self.assertFalse(hasattr(controls, "step_back_requested"))
         self.assertFalse(hasattr(controls, "step_forward_requested"))
 

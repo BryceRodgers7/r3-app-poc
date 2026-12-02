@@ -1578,9 +1578,9 @@ coverage.
 Both windows put every control in one fixed-width column down the
 right edge (`MainWindow._build_control_rail`), so the video panel gets
 the window's full height. This departs from
-[`window-layouts.pdf`](window-layouts.pdf) page 2, which predates the
-jog wheel: its bottom strip was thin because it held a slider, and the
-140px wheel would have turned it into a large height cost. For a 16:9
+[`window-layouts.pdf`](window-layouts.pdf) page 2, whose bottom strip
+was thin because it held only a slider: the referee transport is now
+nine rows of buttons, which would be a large height cost there. For a 16:9
 grid on a roughly 16:9 monitor, height is the limiting dimension, so
 the first ~125px of a side rail on a maximized 1080p window is free
 while any bottom strip costs picture size immediately. The one case
@@ -1612,12 +1612,12 @@ pressed look:
   handler blocks the UI thread, or when the press disables the button
   (Challenge). End Game calls `flash()` again after its confirm modal,
   because the stop that follows blocks the UI thread for over a second.
-  The jog wheel's rim uses the same color for the whole gesture.
+  The seek bar's handle uses the same color while it is dragged.
 - **Active** (blue): a latched highlight set from `UiState` in
   `_render_state`, never from the click, so it shows what the
   controller did rather than what the button assumed. Current
-  playback rate, open time-out / challenge clip, marked clip
-  (`UiState.current_clip_marked`), and visible camera feeds.
+  playback rate, running inch rate, open time-out / challenge clip,
+  marked clip (`UiState.current_clip_marked`), and visible camera feeds.
 
 QSS rule order in `control_button_style` is load-bearing; see its
 docstring. `_render_state` runs at up to 25 Hz, so `set_tone` and
@@ -1741,41 +1741,56 @@ Native render rectangle behavior, measured on `d3d11videosink`
   pixel). At 17000 wide it fails with "Internal data stream error": the
   16384 limit. That is why a large tile can't reach 8x by rectangle alone.
 
-### 11.6 Referee jog wheel + step transport (Phase 14.F + later)
+### 11.6 Referee step + inch transport
 
-The referee window's `JogWheel` (replaced the Phase 14.C
-`ScrubberSlider`) is a circular drag control: 1° of rotation = 1
-frame, counter-clockwise = forward, clockwise = rewind, with an
-inertial coast on release. A drawn direction guide (curved arrows +
-"FF" / "REW" labels) sits on the wheel face. The wheel is interactive
-only while a challenge lockout is active (Phase 14.F gate) and greys
-out otherwise. Each degree emits `seek_by_frames_requested(int)` wired
-to `PlaybackController.step_frames`, which is a pure seek-and-pause
-primitive: it always lands in PAUSED and clamps to the replayable
-range and the challenge fence (§14.D clip bounds). After the range clamp
-it snaps the target onto the nearest recorded frame of the first feed
-that has one there (`_snap_to_recorded_frame_locked`), so a run of steps
-can't drift off the frames: `frame_period_ns` is a whole number of ns
-and the recorded period usually isn't (29.97 fps = 33,366,700.03 ns).
-Every step then moves exactly one frame on every feed, across segment
-seams too (`REPLAY_SEAM_GLITCH.md` §9). Older rows aren't snapped.
+`PlaybackController.step_frames` is a pure seek-and-pause primitive: it
+always lands in PAUSED and clamps to the replayable range and the
+challenge fence (§14.D clip bounds). After the range clamp it snaps the
+target onto the nearest recorded frame of the first feed that has one
+there (`_snap_to_recorded_frame_locked`), so a run of steps can't drift
+off the frames: `frame_period_ns` is a whole number of ns and the
+recorded period usually isn't (29.97 fps = 33,366,700.03 ns). Every step
+then moves exactly one frame on every feed, across segment seams too
+(`REPLAY_SEAM_GLITCH.md` §9). Older rows aren't snapped.
+
+**Inch controls.** `InchControlsWidget` (it replaced the jog wheel) has
+two columns of buttons, backward on the left and forward on the right,
+at 2, 3, 5, 8 and 10 frames per second. Each label adds the speed
+that works out to, 1/round(`target_fps`/N), painted fainter
+(`InchButton`). A button calls
+`start_inching(±N)`: one frame is stepped at once, then one more every
+1/N s from `_inch_timer`, with the same arithmetic as a step
+(`_step_target_locked`). Ticks decode on the replay workers, like
+free-running replay (§6). While it runs, the mode is REPLAY /
+SLOW_MOTION with a playback rate of 0, and
+`UiState.inch_frames_per_second` carries the signed rate (it lights the
+button and makes Play/Pause read "Pause").
+
+- It ends when any other transport action takes over. All of them start
+  or stop the replay clock, and both of those call `_stop_inch_locked`,
+  so a new transport method gets this by using the clock helpers. A
+  challenge ending, End Game, a lost source and `shutdown` end it too.
+  Showing or hiding a camera and zoom/pan do not.
+- It holds paused at the end of the play in its direction of travel (the
+  start of the play or of the recording going backward).
+- The live edge is not an end: going forward past the newest finalized
+  segment, it waits there for the next one.
 
 **Auto-pause / resume policy.** `step_frames` itself never resumes,
 but two gesture wrappers apply a configurable policy (defaults shown,
 all under `[replay]`):
 
-- **Jog wheel** (`jog_wheel_resume_after_release`, default `true`): the
-  wheel emits `jog_engaged` on touch and `jog_released` once it fully
-  settles (release + coast). `begin_jog()` captures the playback rate
-  at touch; `end_jog()` resumes at that rate when the gesture settles
-  (slow-mo is preserved; a pre-touch pause stays paused). `false`
-  keeps it paused after settling.
+- **Seek bar** (`jog_wheel_resume_after_release`, default `true`; the
+  key keeps its name from the removed jog wheel): `begin_jog()` captures
+  the playback rate at press; `end_jog()` resumes at that rate on
+  release (slow-mo is preserved; a pause, or inching, stays stopped).
+  `false` keeps it paused.
 - **Step buttons** (`step_button_resume_after_click`, default `false`):
   `step_frames_button()` captures the pre-click rate, steps, and stays
   paused by default; `true` resumes at the pre-click rate.
 - **Clip-start hold** (`hold_paused_at_clip_start`, default `true`):
-  overrides both of the above — when a jog/step lands the playhead at
-  the start of the clip (the challenge fence's lower edge, else
+  overrides both of the above — when a seek or step lands the playhead
+  at the start of the clip (the challenge fence's lower edge, else
   start-of-recording), it holds paused regardless.
 
 `_resume_or_hold` centralizes the decision and only resumes when the
@@ -1788,12 +1803,12 @@ spans the clip under review: `UiState.review_range_ns` is the challenge
 fence with its open end resolved, and `playback_position_ns` is the
 replay clock. The Phase 14.C `ScrubberSlider` it follows ran the whole
 replayable range, where most of the bar would be behind the fence. Same
-challenge gate as the wheel. It stays on screen, greyed, outside a
+challenge gate as the buttons. It stays on screen, greyed, outside a
 challenge, because showing it on demand would resize the feeds at the
 moment a challenge opens.
 
-A press drives `seek_to_session_time` inside the jog gesture
-(`begin_jog`/`end_jog`), so a seek pauses under the hand and resumes per
+A press drives `seek_to_session_time` between
+`begin_jog` and `end_jog`, so a seek pauses under the hand and resumes per
 `jog_wheel_resume_after_release`. A seek renders every feed synchronously
 on the UI thread (about 180 ms at four 1080p feeds), so mouse moves only
 record the handle position and a 33 ms timer seeks to the latest one.
@@ -1917,7 +1932,7 @@ current behavior; on the architecture-doc "Still open" list.
   encoding starts, so a re-run with everything already done skips it.
 - **`app/ui/`** — `MainWindow` (re-used for referee + operator with
   flags), `operator_controls_widget` / `referee_controls_widget`,
-  `jog_wheel` (referee transport), `multi_feed_video_panel`,
+  `inch_controls_widget` (referee transport), `multi_feed_video_panel`,
   `status_bar_widget`, `video_widget`, `diagnostics_widget`,
   `recovery_dialog`, the startup-only `prematch_dialog` /
   `prematch_flow` / `starting_cameras_window`, and the operator-only

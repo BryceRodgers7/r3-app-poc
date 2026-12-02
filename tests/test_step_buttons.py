@@ -17,7 +17,7 @@ class StepButtonStateTests(unittest.TestCase):
 
     def test_button_labels(self) -> None:
         controls = RefereeControlsWidget(button_height=72)
-        self.assertEqual(controls.step_back_button.text(), "Step ◀")
+        self.assertEqual(controls.step_back_button.text(), "◀ Step")
         self.assertEqual(controls.step_forward_button.text(), "Step ▶")
 
     def test_buttons_disabled_at_construction(self) -> None:

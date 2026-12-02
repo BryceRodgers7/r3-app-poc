@@ -81,5 +81,9 @@ class UiState:
     # edge) this drives the referee window's seek bar.
     review_range_ns: tuple[int, int] | None = None
     playback_position_ns: int | None = None
+    # Signed frames per second while the referee's inch controls are playing
+    # frame by frame (negative = backward); 0 otherwise. The playback rate is
+    # 0 meanwhile, so this is what says the video is moving.
+    inch_frames_per_second: int = 0
 
 

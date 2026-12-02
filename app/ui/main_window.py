@@ -31,7 +31,7 @@ from app.ui.alert_banner import AlertBanner
 from app.ui.camera_visibility_ribbon import CameraVisibilityRibbon
 from app.ui.challenge_dialog import ChallengeDialog
 from app.ui.diagnostics_widget import DiagnosticsWidget
-from app.ui.jog_wheel import JogWheel
+from app.ui.inch_controls_widget import InchControlsWidget
 from app.ui.review_seek_bar import ReviewSeekBar
 from app.ui.multi_feed_video_panel import MultiFeedVideoPanel
 from app.ui.operator_controls_widget import OperatorControlsWidget
@@ -56,10 +56,9 @@ class MainWindow(QMainWindow):
     window builds:
 
     - `"referee"` — `RefereeControlsWidget` with the replay/review
-      transport (Phase 14.C: Play/Pause, 2x, 1/2x, 1/4x, 1/8x,
-      Rewind Ns, Step ◀/▶, plus a jog wheel + play-number badge per
-      Phase 14.F). Default to keep older test callers that don't pass
-      the kwarg working as before.
+      transport (Play/Pause, 2x, Rewind Ns, ◀ Step / Step ▶) plus the `InchControlsWidget` frame-by-frame
+      buttons. Default to keep older test callers that don't pass the
+      kwarg working as before.
     - `"operator"` — `OperatorControlsWidget` with the recording
       transport (Start/Stop game, Next Play). Combined with
       `live_only_window=True` it's the persistent operator's pane.
@@ -190,12 +189,11 @@ class MainWindow(QMainWindow):
         # their own CameraVisibilityRibbon — per-spec, hiding a feed on
         # one window does NOT hide it on the other. The operator window
         # adds a Post-process & Exit link + a free-floating Play/Clip
-        # counter overlay; the referee window adds a jog wheel
-        # (Phase 14.F, replaces the Phase 14.C slider) and a
-        # play-number badge.
+        # counter overlay; the referee window adds the inch (frame-by-
+        # frame) buttons, the seek bar and the play selector.
         self.camera_ribbon: CameraVisibilityRibbon | None = None
         self.post_process_link: QLabel | None = None
-        self.jog_wheel: JogWheel | None = None
+        self.inch_controls: InchControlsWidget | None = None
         self.review_seek_bar: ReviewSeekBar | None = None
         # Referee only: pick which play to review during a challenge.
         self.play_selector: PlaySelectorWidget | None = None
@@ -204,7 +202,11 @@ class MainWindow(QMainWindow):
             self.post_process_link = self._build_post_process_link()
         elif controls_role == "referee":
             self.camera_ribbon = CameraVisibilityRibbon(enabled_feeds, self)
-            self.jog_wheel = JogWheel(self)
+            self.inch_controls = InchControlsWidget(
+                button_height=settings.touch_button_height,
+                recording_fps=settings.target_fps,
+                parent=self,
+            )
             self.review_seek_bar = ReviewSeekBar(self)
             self.play_selector = PlaySelectorWidget(parent=self)
 
@@ -291,13 +293,13 @@ class MainWindow(QMainWindow):
             Post-process link
 
         Referee:
-            clip readout + ribbon | stretch | RefereeControlsWidget |
-            JogWheel | status
+            clip readout + ribbon | stretch | play selector |
+            RefereeControlsWidget | InchControlsWidget | status
 
         The clip readout stays at the top on both windows, and the
-        transport keeps the bottom of the rail. The jog wheel sits with
-        the transport buttons because they're the same gated surface
-        (Phase 14.F).
+        transport keeps the bottom of the rail. The referee's two button
+        blocks share the height by their row counts, so all eight rows fit
+        a short window and grow to the touch size on a tall one.
         """
         rail = QWidget(self)
         rail.setFixedWidth(_CONTROL_RAIL_WIDTH)
@@ -311,10 +313,10 @@ class MainWindow(QMainWindow):
             rail_layout.addWidget(self._status_bar)
             rail_layout.addWidget(self.post_process_link)
         else:
-            rail_layout.addStretch(1)
+            rail_layout.addStretch(0)
             rail_layout.addWidget(self.play_selector)
-            rail_layout.addWidget(self.referee_controls)
-            rail_layout.addWidget(self.jog_wheel, alignment=Qt.AlignmentFlag.AlignHCenter)
+            rail_layout.addWidget(self.referee_controls, stretch=3)
+            rail_layout.addWidget(self.inch_controls, stretch=5)
             rail_layout.addWidget(self._status_bar)
         return rail
 
@@ -331,15 +333,6 @@ class MainWindow(QMainWindow):
             self.referee_controls.speed_2x_requested.connect(
                 lambda: self._controller.set_playback_rate(2.0)
             )
-            self.referee_controls.half_speed_requested.connect(
-                lambda: self._controller.set_playback_rate(0.5)
-            )
-            self.referee_controls.quarter_speed_requested.connect(
-                lambda: self._controller.set_playback_rate(0.25)
-            )
-            self.referee_controls.eighth_speed_requested.connect(
-                lambda: self._controller.set_playback_rate(0.125)
-            )
             # Phase 12.B: frame-step buttons — read the configured count
             # at click time so a future runtime knob (12.C) can update
             # `settings.replay_frame_step_count` without re-wiring.
@@ -355,28 +348,20 @@ class MainWindow(QMainWindow):
                     +self._settings.replay_frame_step_count
                 )
             )
-        if self.jog_wheel is not None:
-            # Phase 14.F: each degree of rotation seeks by `frames_per_degree`
-            # frames (default 1). step_frames already clamps to clip-bounds
-            # (Phase 14.D) and to the available replay range, so the wheel
-            # is a pure seek source — no clamping logic at the widget.
-            self.jog_wheel.seek_by_frames_requested.connect(
-                self._controller.step_frames
-            )
-            # Auto-resume policy: capture the pre-jog rate on touch and
-            # (per config) resume it once the wheel settles.
-            self.jog_wheel.jog_engaged.connect(self._controller.begin_jog)
-            self.jog_wheel.jog_released.connect(self._controller.end_jog)
+        if self.inch_controls is not None:
+            # Runs until another transport control takes over; the
+            # controller ends it (see `PlaybackController.start_inching`).
+            self.inch_controls.inch_requested.connect(self._controller.start_inching)
         if self.review_seek_bar is not None:
-            # A seek is the same gesture as a jog: pause under the
-            # referee's hand, then resume at the rate it interrupted.
+            # A seek pauses under the referee's hand, then (per config)
+            # resumes at the rate it interrupted.
             self.review_seek_bar.seek_requested.connect(
                 self._controller.seek_to_session_time
             )
             self.review_seek_bar.seek_started.connect(self._controller.begin_jog)
             self.review_seek_bar.seek_finished.connect(self._controller.end_jog)
         # Phase 14.F: the challenge-state signal gates the referee
-        # transport (every transport button + the jog wheel) — disabled
+        # transport (every transport button + the seek bar) — disabled
         # outside a challenge, enabled while one is active. The
         # coordinator owns the state (one challenge across both
         # windows), so the signal lives on the coordinator's bus, not
@@ -457,11 +442,14 @@ class MainWindow(QMainWindow):
         # narrower gate is enough.
         if self.referee_controls is not None:
             self.referee_controls.set_pause_label_for_rate(
-                state.playback_overlay.playback_rate
+                state.playback_overlay.playback_rate,
+                inching=state.inch_frames_per_second != 0,
             )
             self.referee_controls.set_active_rate(
                 state.playback_overlay.playback_rate
             )
+        if self.inch_controls is not None:
+            self.inch_controls.set_active_inch(state.inch_frames_per_second)
         if self.review_seek_bar is not None:
             self.review_seek_bar.update_review(
                 state.review_range_ns, state.playback_position_ns
@@ -589,8 +577,8 @@ class MainWindow(QMainWindow):
             self.referee_controls.set_transport_enabled(active)
         if self.play_selector is not None:
             self.play_selector.set_challenge_active(active)
-        if self.jog_wheel is not None:
-            self.jog_wheel.set_wheel_enabled(active)
+        if self.inch_controls is not None:
+            self.inch_controls.set_transport_enabled(active)
         if self.review_seek_bar is not None:
             self.review_seek_bar.set_bar_enabled(active)
 
@@ -704,13 +692,16 @@ class MainWindow(QMainWindow):
     def _on_pause_button_pressed(self) -> None:
         """Phase 14.C: Play/Pause toggle handler.
 
-        From PAUSED (rate==0): resume at 1.0×. From REPLAY/LIVE: pause
-        at the current playback position. Routes through the existing
-        controller primitives; the controller's gating handles the
-        live-only / pre-recording cases.
+        From PAUSED (rate==0): resume at 1.0×. From REPLAY/LIVE, or
+        while inching: pause at the current playback position. Routes
+        through the existing controller primitives; the controller's
+        gating handles the live-only / pre-recording cases.
         """
         state = self._controller.get_state()
-        if state.playback_overlay.playback_rate <= 0.0:
+        if (
+            state.playback_overlay.playback_rate <= 0.0
+            and not state.inch_frames_per_second
+        ):
             self._controller.set_playback_rate(1.0)
         else:
             self._controller.pause_playback()

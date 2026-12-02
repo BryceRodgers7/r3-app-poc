@@ -53,7 +53,7 @@ class ControlRailLayoutTests(_QtTestCase):
         rail = window.camera_ribbon.parentWidget()
         self.assertEqual(rail.width(), _CONTROL_RAIL_WIDTH)
         self.assertIs(window.referee_controls.parentWidget(), rail)
-        self.assertIs(window.jog_wheel.parentWidget(), rail)
+        self.assertIs(window.inch_controls.parentWidget(), rail)
         self.assertIs(window._status_bar.parentWidget(), rail)
 
     def test_operator_controls_share_the_rail(self) -> None:
@@ -123,11 +123,10 @@ class RenderStateHighlightTests(_QtTestCase):
         window = _make_window(controls_role="referee")
         state = UiState()
         state.playback_overlay = dataclasses.replace(
-            state.playback_overlay, playback_rate=0.25
+            state.playback_overlay, playback_rate=2.0
         )
         window._render_state(state)
-        self.assertTrue(window.referee_controls.quarter_speed_button.is_active())
-        self.assertFalse(window.referee_controls.half_speed_button.is_active())
+        self.assertTrue(window.referee_controls.speed_2x_button.is_active())
 
 
 class TransientStatusLabelTests(_QtTestCase):

@@ -42,9 +42,9 @@ def format_clip_time(duration_ns: int) -> str:
 class ReviewSeekBar(QWidget):
     """Horizontal seek bar over one clip's session-time range.
 
-    Gesture lifecycle matches `JogWheel`: `seek_started` fires on press
-    and `seek_finished` on release, so the controller can capture the
-    playback rate and decide whether to resume.
+    Gesture lifecycle: `seek_started` fires on press and `seek_finished`
+    on release, so the controller can capture the playback rate and
+    decide whether to resume.
     """
 
     # qint64: session-time exceeds the 32-bit range of `Signal(int)`.
@@ -66,7 +66,7 @@ class ReviewSeekBar(QWidget):
         self._position_ns: int | None = None
         self._dragging = False
         self._pending_seek_ns: int | None = None
-        # Same Phase 14.F gate as the jog wheel: off until a challenge opens.
+        # Phase 14.F gate, as for the transport: off until a challenge opens.
         self._bar_enabled = False
 
         self._seek_timer = QTimer(self)

@@ -1,8 +1,8 @@
 """Phase 14.F: referee-window transport gating on challenge state.
 
-Locks in that the entire referee transport (every button + the jog
-wheel) is disabled outside an active challenge and enabled only
-while `challenge_state_changed(True)` is in flight.
+Locks in that the entire referee transport (every transport button,
+the inch buttons included) is disabled outside an active challenge and
+enabled only while `challenge_state_changed(True)` is in flight.
 """
 
 from __future__ import annotations
@@ -69,12 +69,10 @@ def _transport_buttons(window) -> list:
     return [
         controls.pause_button,
         controls.speed_2x_button,
-        controls.half_speed_button,
-        controls.quarter_speed_button,
-        controls.eighth_speed_button,
         controls.rewind_button,
         controls.step_back_button,
         controls.step_forward_button,
+        *window.inch_controls.buttons(),
     ]
 
 
@@ -90,8 +88,6 @@ class RefereeTransportGatingTests(unittest.TestCase):
                 button.isEnabled(),
                 f"{button.text()!r} should start disabled (no challenge active)",
             )
-        self.assertIsNotNone(window.jog_wheel)
-        self.assertFalse(window.jog_wheel.is_wheel_enabled())
 
     def test_challenge_active_enables_every_transport_widget(self) -> None:
         window, coord = _make_referee_window()
@@ -101,7 +97,6 @@ class RefereeTransportGatingTests(unittest.TestCase):
                 button.isEnabled(),
                 f"{button.text()!r} should be enabled while a challenge is active",
             )
-        self.assertTrue(window.jog_wheel.is_wheel_enabled())
 
     def test_challenge_end_disables_every_transport_widget(self) -> None:
         window, coord = _make_referee_window()
@@ -112,20 +107,6 @@ class RefereeTransportGatingTests(unittest.TestCase):
                 button.isEnabled(),
                 f"{button.text()!r} should be disabled after the challenge ends",
             )
-        self.assertFalse(window.jog_wheel.is_wheel_enabled())
-
-    def test_jog_wheel_seek_routes_to_step_frames(self) -> None:
-        # The jog wheel is a pure seek source; its `seek_by_frames_requested`
-        # signal must be wired to `controller.step_frames` so the
-        # controller's clip-bounds clamping (Phase 14.D) applies.
-        window, _coord = _make_referee_window()
-        wheel = window.jog_wheel
-        assert wheel is not None  # nosec: assert ok in test
-        wheel.set_wheel_enabled(True)
-        wheel.seek_by_frames_requested.emit(3)
-        window._controller.step_frames.assert_called_with(3)
-        wheel.seek_by_frames_requested.emit(-2)
-        window._controller.step_frames.assert_called_with(-2)
 
 
 if __name__ == "__main__":

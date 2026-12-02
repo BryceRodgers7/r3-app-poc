@@ -474,21 +474,20 @@ class AppSettings:
     # was hardcoded to 10s; the spec ships at 5s. Operators can override
     # via `[replay] rewind_seconds = N`.
     replay_rewind_seconds: int = 5
-    # Jog wheel / step-button auto-pause behavior (see
+    # Seek-bar / step-button auto-pause behavior (see
     # `PlaybackController`). All three are referee-transport knobs.
     #
     # `jog_wheel_resume_after_release` (default True): when the referee
-    # touches the jog wheel and lets it settle (release + inertia
-    # stop), playback resumes at whatever rate it was at before the
-    # touch. False keeps it paused after the wheel settles. The review
-    # seek bar follows the same setting.
+    # releases the review seek bar, playback resumes at whatever rate it
+    # was at before the press. False keeps it paused. (The key keeps its
+    # name from the jog wheel the bar once shared it with.)
     #
     # `step_button_resume_after_click` (default False): the Step ◀ / ▶
     # buttons stay paused after a click by default; True makes them
-    # resume at the pre-click rate, mirroring the jog wheel.
+    # resume at the pre-click rate.
     #
     # `hold_paused_at_clip_start` (default True): overrides the two
-    # flags above — when a jog or step lands the playhead at the start
+    # flags above — when a seek or step lands the playhead at the start
     # of the clip, hold paused regardless of the resume settings.
     replay_jog_wheel_resume_after_release: bool = True
     replay_step_button_resume_after_click: bool = False

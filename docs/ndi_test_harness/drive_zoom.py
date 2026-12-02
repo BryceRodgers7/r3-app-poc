@@ -330,10 +330,10 @@ def run():
     bar.seek_requested.disconnect(seeks.append)
 
     # Resume policy: a seek interrupts playback, then restores it.
-    QTest.mouseClick(r.half_speed_button, LEFT)
+    QTest.mouseClick(r.pause_button, LEFT)  # Play
     wait(500)
     rate = lambda: ref._controller.get_state().playback_overlay.playback_rate
-    check("playing at 1/2x before the seek", rate() == 0.5, rate())
+    check("playing at 1x before the seek", rate() == 1.0, rate())
     px, py = to_screen(bar, left + (right - left) * 0.4, bar.height() // 2)
     user32.SetCursorPos(px, py)
     wait(60)
@@ -342,7 +342,7 @@ def run():
     during = rate()
     user32.mouse_event(0x0004, 0, 0, 0, 0)
     wait(400)
-    check("seek pauses under the hand, then resumes at 1/2x", during == 0.0 and rate() == 0.5, f"{during} -> {rate()}")
+    check("seek pauses under the hand, then resumes at 1x", during == 0.0 and rate() == 1.0, f"{during} -> {rate()}")
     t0 = ref._controller.get_playback_session_time_ns()
     wait(1200)
     fraction_before = (t0 - start_ns) / (end_ns - start_ns)

@@ -3,13 +3,15 @@
 Covers the widget-level contract for the rebuilt
 `RefereeControlsWidget`:
 
-- Speed buttons (2x, 1/2x, 1/4x, 1/8x) emit distinct signals.
+- Play/Pause is double width, 2x shares a row with Rewind, and the
+  fixed slow-motion buttons are gone (the inch buttons cover them).
 - Rewind button label reflects `rewind_seconds`.
 - Pause label flips between Play and Pause based on `playback_rate`.
 
-Phase 14.F removed the `ScrubberSlider` (replaced by `JogWheel`) —
-slider tests moved to `test_jog_wheel.py`. The free-floating play-
-number badge was later removed (no chrome overlays the video feed).
+Phase 14.F removed the `ScrubberSlider`; the jog wheel that replaced it
+has since given way to the inch buttons (`test_inch_controls.py`). The
+free-floating play-number badge was later removed (no chrome overlays
+the video feed).
 """
 
 from __future__ import annotations
@@ -28,28 +30,32 @@ class _QtTestCase(unittest.TestCase):
 
 
 class RefereeControlsButtonSurfaceTests(_QtTestCase):
-    def test_all_speed_buttons_present(self) -> None:
+    def test_slow_motion_buttons_are_gone(self) -> None:
         controls = RefereeControlsWidget(button_height=72)
-        for attr in (
-            "speed_2x_button",
-            "half_speed_button",
-            "quarter_speed_button",
-            "eighth_speed_button",
-        ):
-            self.assertTrue(hasattr(controls, attr), f"missing {attr}")
+        for name in ("half_speed", "quarter_speed", "eighth_speed"):
+            self.assertFalse(hasattr(controls, f"{name}_button"), name)
+            self.assertFalse(hasattr(controls, f"{name}_requested"), name)
 
-    def test_speed_buttons_emit_distinct_signals(self) -> None:
+    def test_2x_emits_its_signal(self) -> None:
         controls = RefereeControlsWidget(button_height=72)
         emitted: list[str] = []
         controls.speed_2x_requested.connect(lambda: emitted.append("2x"))
-        controls.half_speed_requested.connect(lambda: emitted.append("0.5"))
-        controls.quarter_speed_requested.connect(lambda: emitted.append("0.25"))
-        controls.eighth_speed_requested.connect(lambda: emitted.append("0.125"))
         controls.speed_2x_button.clicked.emit()
-        controls.half_speed_button.clicked.emit()
-        controls.quarter_speed_button.clicked.emit()
-        controls.eighth_speed_button.clicked.emit()
-        self.assertEqual(emitted, ["2x", "0.5", "0.25", "0.125"])
+        self.assertEqual(emitted, ["2x"])
+
+    def test_play_is_double_width_above_2x_and_rewind_then_the_steps(self) -> None:
+        controls = RefereeControlsWidget(button_height=72)
+        layout = controls.layout()
+
+        def cell(button):
+            row, column, _rows, columns = layout.getItemPosition(layout.indexOf(button))
+            return row, column, columns
+
+        self.assertEqual(cell(controls.pause_button), (0, 0, 2))
+        self.assertEqual(cell(controls.speed_2x_button), (1, 0, 1))
+        self.assertEqual(cell(controls.rewind_button), (1, 1, 1))
+        self.assertEqual(cell(controls.step_back_button), (2, 0, 1))
+        self.assertEqual(cell(controls.step_forward_button), (2, 1, 1))
 
     def test_rewind_label_uses_configured_seconds(self) -> None:
         # Phase 14.C: the label is built from settings at construction
@@ -72,27 +78,14 @@ class RefereeControlsButtonSurfaceTests(_QtTestCase):
         controls.set_pause_label_for_rate(0.25)
         self.assertIn("Pause", controls.pause_button.text())
 
-    def test_active_rate_lights_only_the_matching_button(self) -> None:
+    def test_2x_is_lit_only_at_2x(self) -> None:
         controls = RefereeControlsWidget(button_height=72)
-        controls.set_active_rate(0.5)
-        self.assertTrue(controls.half_speed_button.is_active())
-        self.assertFalse(controls.speed_2x_button.is_active())
-        self.assertFalse(controls.quarter_speed_button.is_active())
-        self.assertFalse(controls.eighth_speed_button.is_active())
-
-    def test_active_rate_moves_between_buttons(self) -> None:
-        controls = RefereeControlsWidget(button_height=72)
-        controls.set_active_rate(0.5)
-        controls.set_active_rate(0.125)
-        self.assertFalse(controls.half_speed_button.is_active())
-        self.assertTrue(controls.eighth_speed_button.is_active())
-
-    def test_no_speed_button_lit_at_normal_speed_or_paused(self) -> None:
-        controls = RefereeControlsWidget(button_height=72)
-        for rate in (1.0, 0.0):
-            controls.set_active_rate(0.5)
+        controls.set_active_rate(2.0)
+        self.assertTrue(controls.speed_2x_button.is_active())
+        for rate in (1.0, 0.5, 0.0):
+            controls.set_active_rate(2.0)
             controls.set_active_rate(rate)
-            self.assertFalse(controls.half_speed_button.is_active())
+            self.assertFalse(controls.speed_2x_button.is_active(), rate)
 
 
 if __name__ == "__main__":
