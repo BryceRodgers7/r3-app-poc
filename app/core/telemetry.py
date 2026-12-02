@@ -152,6 +152,15 @@ class FeedMetricsSnapshot:
     # PTS are uneven — see docs/NDI_LOW_FPS_INVESTIGATION.md.
     rate_dropped_per_sec: float = 0.0
     rate_duplicated_per_sec: float = 0.0
+    # Ingest frame timing, unlike `source_fps` (a 5 s average that smears a
+    # stall over several seconds). `source_age_ms` is how long ago the last
+    # frame arrived (-1 before the first one): during a stall it grows by
+    # ~1000 per tick, so the stall's start is visible to the second.
+    # `source_gap_max_ms` is the longest gap between two consecutive frames
+    # over the last ~2 s: it exposes micro-stalls the average hides, and the
+    # first tick after a stall ends reports that stall's full length.
+    source_age_ms: float = -1.0
+    source_gap_max_ms: float = 0.0
 
     @property
     def record_queue_saturation_pct(self) -> float:
@@ -237,6 +246,11 @@ class FeedMetrics:
         "_rate_totals",
         "_rate_dropped_per_sec",
         "_rate_duplicated_per_sec",
+        "_gap_lock",
+        "_last_source_at",
+        "_gap_bucket",
+        "_gap_cur_max",
+        "_gap_prev_max",
     )
 
     def __init__(
@@ -272,9 +286,32 @@ class FeedMetrics:
         self._rate_totals: tuple[float, int, int] | None = None
         self._rate_dropped_per_sec = 0.0
         self._rate_duplicated_per_sec = 0.0
+        # Inter-frame gap tracking for `source_age_ms` / `source_gap_max_ms`.
+        # The longest gap is kept per whole second (this one and the one
+        # before it), so the snapshot's "last ~2 s" needs no per-frame list.
+        self._gap_lock = threading.Lock()
+        self._last_source_at: float | None = None
+        self._gap_bucket = -1
+        self._gap_cur_max = 0.0
+        self._gap_prev_max = 0.0
 
     def tick_source(self) -> None:
         self._source.tick()
+        now = self._clock()
+        with self._gap_lock:
+            last = self._last_source_at
+            self._last_source_at = now
+            if last is None:
+                return
+            gap = now - last
+            bucket = int(now)
+            if bucket == self._gap_bucket:
+                if gap > self._gap_cur_max:
+                    self._gap_cur_max = gap
+            else:
+                self._gap_prev_max = self._gap_cur_max if bucket - self._gap_bucket == 1 else 0.0
+                self._gap_cur_max = gap
+                self._gap_bucket = bucket
 
     def tick_preview(self) -> None:
         self._preview.tick()
@@ -343,7 +380,27 @@ class FeedMetrics:
         self._rate_dropped_per_sec = (dropped - prev_dropped) / elapsed
         self._rate_duplicated_per_sec = (duplicated - prev_duplicated) / elapsed
 
+    def _source_timing(self) -> tuple[float, float]:
+        """`(age_ms, gap_max_ms)` of the ingest frames; age is -1 before the first."""
+        now = self._clock()
+        with self._gap_lock:
+            last = self._last_source_at
+            bucket = self._gap_bucket
+            cur = self._gap_cur_max
+            prev = self._gap_prev_max
+        age_ms = -1.0 if last is None else max(0.0, now - last) * 1000.0
+        # The current bucket counts for this second and the next; the one
+        # before it only for this second, which keeps the window at ~2 s.
+        age_buckets = int(now) - bucket
+        gap = 0.0
+        if bucket >= 0 and age_buckets <= 1:
+            gap = cur
+            if age_buckets <= 0:
+                gap = max(gap, prev)
+        return age_ms, gap * 1000.0
+
     def snapshot(self) -> FeedMetricsSnapshot:
+        age_ms, gap_max_ms = self._source_timing()
         return FeedMetricsSnapshot(
             feed_id=self.feed_id,
             display_name=self.display_name,
@@ -362,6 +419,8 @@ class FeedMetrics:
             queue_max_time_recording_ms=self._queue_max_time_recording_ms,
             rate_dropped_per_sec=self._rate_dropped_per_sec,
             rate_duplicated_per_sec=self._rate_duplicated_per_sec,
+            source_age_ms=age_ms,
+            source_gap_max_ms=gap_max_ms,
         )
 
 
@@ -646,6 +705,15 @@ class TelemetryHub:
             float(disk_budget_mb_s) if disk_budget_mb_s is not None else None
         )
         self._disk_slow_streak = 0
+        # Optional network context (NIC counters, per-camera ping, NDI
+        # discovery) logged alongside a feed-lost verdict. Anything with a
+        # `context_for(feed_id) -> str` method; see `network_diagnostics`.
+        self._network_diagnostics: Any = None
+
+    def set_network_diagnostics(self, diagnostics: Any) -> None:
+        """Attach the provider whose context is logged when a feed is lost."""
+        with self._lock:
+            self._network_diagnostics = diagnostics
 
     def register(self, feed_id: str, display_name: str) -> FeedMetrics:
         """Create and store a `FeedMetrics` for `feed_id`."""
@@ -758,6 +826,15 @@ class TelemetryHub:
                 periodic_registrar(self._disk_interval, self._log_disk_snapshot)
             )
         self._started = True
+        # Its own background threads do the sampling; a failure to start it
+        # must never stop the feeds' own telemetry.
+        with self._lock:
+            diagnostics = self._network_diagnostics
+        if diagnostics is not None:
+            try:
+                diagnostics.start()
+            except Exception:
+                LOGGER.warning("network diagnostics failed to start", exc_info=True)
 
     def stop(self) -> None:
         if not self._started:
@@ -770,6 +847,13 @@ class TelemetryHub:
                 cancel()
             except Exception:
                 LOGGER.debug("telemetry cancel raised", exc_info=True)
+        with self._lock:
+            diagnostics = self._network_diagnostics
+        if diagnostics is not None:
+            try:
+                diagnostics.stop()
+            except Exception:
+                LOGGER.debug("network diagnostics stop raised", exc_info=True)
 
     def _log_all_snapshots(self) -> None:
         """Emit periodic INFO log lines for feeds and latency samplers."""
@@ -782,7 +866,7 @@ class TelemetryHub:
             LOGGER.info(
                 "telemetry feed_id=%s source_fps=%.2f preview_fps=%.2f recording_fps=%.2f "
                 "vrate_drop_per_s=%.2f vrate_dup_per_s=%.2f qprv=%d/%d qrec=%d/%d "
-                "qrec_s=%.1f",
+                "qrec_s=%.1f src_age_ms=%.0f src_gap_max_ms=%.0f",
                 snap.feed_id,
                 snap.source_fps,
                 snap.preview_fps,
@@ -794,6 +878,8 @@ class TelemetryHub:
                 snap.queue_depth_recording,
                 snap.queue_max_recording,
                 snap.record_backlog_seconds,
+                snap.source_age_ms,
+                snap.source_gap_max_ms,
             )
             self._evaluate_feed_health(snap)
             self._evaluate_queue_saturation(snap)
@@ -1055,17 +1141,52 @@ class TelemetryHub:
     ) -> None:
         if feed_state is not None:
             if feed_state.state in {FeedState.LIVE, FeedState.DEGRADED}:
+                self._log_lost_context(snap, streak)
                 feed_state.transition_to(FeedState.DISCONNECTED)
         elif not self._health_log.has_open_event(category="feed_lost", feed_id=snap.feed_id):
             # Legacy path for hubs without a registered state machine
             # (kept for tests and tooling that exercise the hub
             # directly).
+            self._log_lost_context(snap, streak)
             self._health_log.record(
                 severity=HealthSeverity.WARNING,
                 category="feed_lost",
                 message=f"No frames observed from {snap.display_name} for {streak}s.",
                 feed_id=snap.feed_id,
             )
+
+    def _log_lost_context(self, snap: FeedMetricsSnapshot, streak: int) -> None:
+        """One WARNING line that says what the pipeline and the network looked like.
+
+        A lost feed is either "packets stopped arriving" (camera, cable, Wi-Fi,
+        switch) or "packets arrive but the ingest thread is blocked" (see
+        docs/NDI_OPEN_BUGS.md section 1). The pipeline half of the answer is
+        `src_age_ms` and the recording queue; the network half comes from
+        `network_diagnostics.context_for`. Read together, they separate the
+        two. This must never raise: it runs on the verdict path.
+        """
+        with self._lock:
+            diagnostics = self._network_diagnostics
+        network = "net_diag=off"
+        if diagnostics is not None:
+            try:
+                network = diagnostics.context_for(snap.feed_id)
+            except Exception:
+                LOGGER.debug("network diagnostics context failed", exc_info=True)
+                network = "net_diag=error"
+        LOGGER.warning(
+            "feed_lost diagnostics feed_id=%s zero_ingest_samples=%d source_fps=%.2f "
+            "src_age_ms=%.0f src_gap_max_ms=%.0f qrec=%d/%d qrec_s=%.1f %s",
+            snap.feed_id,
+            streak,
+            snap.source_fps,
+            snap.source_age_ms,
+            snap.source_gap_max_ms,
+            snap.queue_depth_recording,
+            snap.queue_max_recording,
+            snap.record_backlog_seconds,
+            network,
+        )
 
     def _evaluate_recording_backlog(self, snap: FeedMetricsSnapshot) -> None:
         """Warn the operator while recording falls behind live, before the pipeline stalls.

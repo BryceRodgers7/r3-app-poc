@@ -720,5 +720,70 @@ class ReplayDirectJpegDecodeFlagTests(unittest.TestCase):
         self.assertIn("direct_jpeg_decode", str(ctx.exception))
 
 
+class PostProcessBlockTests(unittest.TestCase):
+    """`[post_process]`: GPU use and the ffmpeg location for Post-process & Exit."""
+
+    def _load(self, toml_text: str) -> AppSettings:
+        with TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "app_settings.toml"
+            config_path.write_text(toml_text, encoding="utf-8")
+            return AppSettings.load(config_path)
+
+    def test_defaults_use_the_gpu_and_search_for_ffmpeg(self) -> None:
+        settings = AppSettings()
+        self.assertTrue(settings.post_process_gpu)
+        self.assertIsNone(settings.post_process_ffmpeg_path)
+
+    def test_a_file_without_the_block_keeps_the_defaults(self) -> None:
+        settings = self._load("[ui]\nshow_diagnostics = false")
+        self.assertTrue(settings.post_process_gpu)
+        self.assertIsNone(settings.post_process_ffmpeg_path)
+
+    def test_empty_block_keeps_the_defaults(self) -> None:
+        settings = self._load("[post_process]")
+        self.assertTrue(settings.post_process_gpu)
+        self.assertIsNone(settings.post_process_ffmpeg_path)
+
+    def test_gpu_can_be_turned_off(self) -> None:
+        self.assertFalse(self._load("[post_process]\ngpu = false").post_process_gpu)
+
+    def test_gpu_can_be_stated_as_on(self) -> None:
+        self.assertTrue(self._load("[post_process]\ngpu = true").post_process_gpu)
+
+    def test_ffmpeg_path_is_read(self) -> None:
+        settings = self._load(
+            "[post_process]\nffmpeg_path = 'D:/tools/ffmpeg/bin/ffmpeg.exe'"
+        )
+        self.assertEqual(
+            settings.post_process_ffmpeg_path, Path("D:/tools/ffmpeg/bin/ffmpeg.exe")
+        )
+
+    def test_blank_ffmpeg_path_means_search(self) -> None:
+        settings = self._load('[post_process]\nffmpeg_path = "   "')
+        self.assertIsNone(settings.post_process_ffmpeg_path)
+
+    def test_a_quoted_gpu_value_is_rejected_not_read_as_true(self) -> None:
+        # bool("false") is True in Python; a quoted value must not turn the
+        # GPU on by accident.
+        for raw in ('"false"', '"off"', "0", "1"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self._load(f"[post_process]\ngpu = {raw}")
+                self.assertIn("gpu", str(ctx.exception))
+                self.assertIn("[post_process]", str(ctx.exception))
+
+    def test_a_non_string_ffmpeg_path_is_rejected(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            self._load("[post_process]\nffmpeg_path = 5")
+        self.assertIn("ffmpeg_path", str(ctx.exception))
+
+    def test_the_example_file_documents_the_block(self) -> None:
+        example = Path(__file__).resolve().parent.parent / "app_settings.toml.example"
+        text = example.read_text(encoding="utf-8")
+        self.assertIn("[post_process]", text)
+        self.assertIn("gpu", text)
+        self.assertIn("ffmpeg_path", text)
+
+
 if __name__ == "__main__":
     unittest.main()

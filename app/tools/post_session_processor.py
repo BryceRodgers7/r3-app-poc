@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 from collections import defaultdict
 from contextlib import contextmanager
@@ -36,11 +35,15 @@ from typing import Callable, Iterator
 from app.core.models import SEGMENT_STATE_COMPLETE, Segment
 from app.core.session_state import SESSION_MANIFEST_FILENAME, SessionState
 from app.storage.metadata_db import MetadataDb
+from app.tools import mp4_encode
 
 LOGGER = logging.getLogger(__name__)
 
-LOCK_FILENAME = ".processing.lock"
-PROCESSED_DIRNAME = "processed"
+# The lock and the output folder are shared with the stand-alone encoder
+# (`app/tools/mp4_encode.py`), so the two cannot run on one session at once
+# and both write to the same place.
+LOCK_FILENAME = mp4_encode.LOCK_FILENAME
+PROCESSED_DIRNAME = mp4_encode.PROCESSED_DIRNAME
 
 
 class ValidationError(RuntimeError):
@@ -117,7 +120,9 @@ def main(argv: list[str] | None = None) -> int:
             LongFormExporter,
         )
         try:
-            exporter = LongFormExporter(ffmpeg_path=args.ffmpeg_path)
+            exporter = LongFormExporter(
+                ffmpeg_path=args.ffmpeg_path, gpu=not args.no_gpu
+            )
         except FfmpegNotFoundError as exc:
             LOGGER.error("%s", exc)
             return 2
@@ -231,37 +236,19 @@ def validate_session_state(session_path: Path) -> dict:
 def acquire_lock(session_path: Path) -> Iterator[Path]:
     """Atomically claim `<session>/.processing.lock` for the duration.
 
-    Uses `O_CREAT | O_EXCL` so two concurrent processors fail-fast
-    rather than corrupting each other's outputs. Lock file contains
-    the holding process's PID for forensic value if a crashed run
-    leaves the lock behind.
+    Delegates to `mp4_encode.session_lock`: created with `O_CREAT |
+    O_EXCL` so two concurrent processors fail-fast rather than
+    corrupting each other's outputs. The lock file holds the owner's
+    PID, and a lock whose owner is no longer running (a crashed run) is
+    reclaimed automatically instead of waiting for someone to delete it.
 
-    On crash, the lock file persists. Operator must delete it
-    manually. (A more sophisticated stale-lock detection — checking
-    whether the PID is alive — is deferred to Phase 8.B+ if the
-    crash-and-resume path needs it.)
+    Raises `ValidationError` when another live run holds the lock.
     """
-    lock_path = session_path / LOCK_FILENAME
     try:
-        fd = os.open(
-            lock_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o644,
-        )
-    except FileExistsError as exc:
-        raise ValidationError(
-            f"another processing run holds {lock_path}. If the prior run "
-            f"crashed, delete this file manually and retry."
-        ) from exc
-    try:
-        os.write(fd, str(os.getpid()).encode("utf-8"))
-        os.close(fd)
-        yield lock_path
-    finally:
-        try:
-            lock_path.unlink()
-        except OSError:
-            LOGGER.warning("could not remove lock file %s", lock_path)
+        with mp4_encode.session_lock(session_path) as lock_path:
+            yield lock_path
+    except mp4_encode.SessionLockedError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def build_plan(db: MetadataDb, session_path: Path) -> ProcessingPlan:
@@ -274,6 +261,9 @@ def build_plan(db: MetadataDb, session_path: Path) -> ProcessingPlan:
 
     Writing-state segments are excluded per §6.6 / §15.7 — a
     not-yet-finalized segment isn't safely readable.
+
+    Each item's `output_path` is `<session>/processed/<date>_<time>_game<N>_
+    <camera>.mp4`, with date, time and camera names read from `session.json`.
     """
     session_id = session_path.name
     segments = db.segments_for_session(session_id)
@@ -304,12 +294,21 @@ def build_plan(db: MetadataDb, session_path: Path) -> ProcessingPlan:
 
     items: list[LongFormPlanItem] = []
     processed_dir = session_path / PROCESSED_DIRNAME
+    # Outputs are named from the session manifest, the same way the
+    # stand-alone encoder names them: <date>_<time>_game<N>_<camera>.mp4,
+    # flat in `processed/`.
+    manifest = mp4_encode.read_manifest(session_path) or {}
+    prefix = mp4_encode.filename_prefix(session_path, manifest)
+    camera_names = mp4_encode.camera_names(manifest)
+    taken: set[Path] = set()
     for (game_subdir, feed_id), segs in sorted(grouped.items()):
         # Sort segments by fragment_index so the concat order matches
         # the recording timeline rather than DB insert order.
         segs.sort(key=lambda s: s.fragment_index)
         total_duration_ns = sum(s.duration_ns for s in segs)
-        output_path = processed_dir / game_subdir / f"{feed_id}.mp4"
+        output_path = mp4_encode.mp4_output_path(
+            processed_dir, prefix, game_subdir, feed_id, camera_names, taken
+        )
         items.append(
             LongFormPlanItem(
                 game_subdir=game_subdir,
@@ -356,13 +355,46 @@ class PostProcessRunResult:
     skipped: int
 
 
+# Finishes the "ffmpeg not found" message for the app (the CLI's own hint
+# names `--ffmpeg`, which does not exist in a GUI).
+IN_APP_FFMPEG_HINT = (
+    "or set ffmpeg_path under [post_process] in app_settings.toml."
+)
+
+
+def preflight_post_process(
+    *,
+    metadata_db_path: Path,
+    ffmpeg_path: Path | None = None,
+) -> str | None:
+    """Why `run_post_process` cannot work right now, or None if it can.
+
+    Cheap (no encoding, no GPU test), so the app calls it **before** it stops
+    the recording: a missing ffmpeg is then reported while the operator can
+    still decide what to do, not after the game has already been stopped.
+    The message is meant to be shown to the operator as is.
+    """
+    if not metadata_db_path.exists():
+        return f"metadata database not found at {metadata_db_path}"
+    try:
+        mp4_encode.locate_tools(
+            ffmpeg_path.resolve() if ffmpeg_path is not None else None,
+            hint=IN_APP_FFMPEG_HINT,
+        )
+    except mp4_encode.FfmpegNotFoundError as exc:
+        return str(exc)
+    return None
+
+
 def run_post_process(
     session_path: Path,
     *,
     metadata_db_path: Path | None = None,
     ffmpeg_path: Path | None = None,
     force: bool = False,
+    gpu: bool = True,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> PostProcessRunResult:
     """Phase 14.E: non-CLI entry point for the in-app modal.
 
@@ -370,13 +402,25 @@ def run_post_process(
     plan-printing. Returns a `PostProcessRunResult` instead of an exit
     code so the dialog can render the outcome.
 
+    `gpu=True` (the default) uses the Intel iGPU + NVIDIA GPU when a test
+    encode shows they work, with a per-file CPU fallback; `gpu=False`
+    encodes on the CPU only.
+
     `progress_callback` is forwarded into `export_all` and fires once
     per plan item. The callback receives `(processed, total, current)`
     where `current` is `"<game_subdir>/<feed_id>"`.
 
-    Pre-flight validation:
+    `status_callback(text)` receives a short, human-readable line each
+    time an item starts encoding, in two lines: what is encoding
+    (`"Encoding game_001/ndi_1 (2 of 3)…"`) and which encode path is in use
+    (`"Using Intel + NVIDIA GPUs (falls back to the CPU per file)"`). The
+    GPU test encode runs when the first item starts, so a run where every
+    item is already done never pays for it; "Checking GPU encoders…" is
+    reported while it runs.
+
+    Pre-flight validation (`preflight_post_process`):
       - metadata DB must exist
-      - ffmpeg binary must resolve
+      - ffmpeg and ffprobe must resolve
       - no other processing run holds the session lock
 
     Note that the in-app path **does not** require the session
@@ -394,10 +438,11 @@ def run_post_process(
     db_path = (
         metadata_db_path or _default_metadata_db_path(session_path)
     ).resolve()
-    if not db_path.exists():
-        return PostProcessRunResult(
-            False, f"metadata database not found at {db_path}", 0, 0, 0
-        )
+    problem = preflight_post_process(
+        metadata_db_path=db_path, ffmpeg_path=ffmpeg_path
+    )
+    if problem is not None:
+        return PostProcessRunResult(False, problem, 0, 0, 0)
 
     # Import here to mirror the CLI's lazy resolution — keeps a missing
     # ffmpeg binary from breaking module import for unrelated callers.
@@ -409,9 +454,26 @@ def run_post_process(
     from app.tools.clips_json_export import write_plays_sidecars_for_session
 
     try:
-        exporter = LongFormExporter(ffmpeg_path=ffmpeg_path)
+        exporter = LongFormExporter(ffmpeg_path=ffmpeg_path, gpu=gpu)
     except FfmpegNotFoundError as exc:
         return PostProcessRunResult(False, str(exc), 0, 0, 0)
+
+    encode_path_line: str | None = None
+
+    def report_status(text: str) -> None:
+        """Forward `text` plus the encode path, working the path out once.
+
+        Called by `export_all` just before an item is encoded, which is the
+        first moment `exporter.profiles` is worth computing.
+        """
+        nonlocal encode_path_line
+        if encode_path_line is None:
+            if gpu:
+                status_callback("Checking GPU encoders…")
+            encode_path_line = (
+                f"Using {mp4_encode.describe_profiles(exporter.profiles)}"
+            )
+        status_callback(f"{text}\n{encode_path_line}")
 
     try:
         with acquire_lock(session_path):
@@ -431,6 +493,9 @@ def run_post_process(
                     session_id=plan.session_id,
                     force=force,
                     progress_callback=progress_callback,
+                    status_callback=(
+                        report_status if status_callback is not None else None
+                    ),
                 )
                 game_subdirs = [item.game_subdir for item in plan.long_form]
                 write_plays_sidecars_for_session(db, session_path, game_subdirs)
@@ -509,6 +574,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "Override the ffmpeg binary location. Default: PATH lookup via "
             "shutil.which. Useful on MSYS2 UCRT64 where ffmpeg may live at "
             "/ucrt64/bin/ffmpeg.exe but isn't on the Git Bash PATH."
+        ),
+    )
+    parser.add_argument(
+        "--no-gpu",
+        action="store_true",
+        help=(
+            "Encode on the CPU only. By default the Intel iGPU (decode) and "
+            "NVIDIA GPU (encode) are used when a test encode shows they work, "
+            "with a per-file CPU fallback."
         ),
     )
     parser.add_argument(

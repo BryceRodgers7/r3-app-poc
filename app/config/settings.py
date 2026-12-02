@@ -266,6 +266,23 @@ def _validate_encoder_settings(
                 )
 
 
+def _validate_post_process(config: dict[str, Any], *, where: str) -> None:
+    """Type-check the `[post_process]` sub-table.
+
+    `gpu` must be a real TOML boolean: `bool("false")` is True in Python, so
+    a quoted value would otherwise silently turn the GPU on.
+    """
+    if "gpu" in config and not isinstance(config["gpu"], bool):
+        raise RuntimeError(
+            f"{where}: gpu={config['gpu']!r} must be true or false (no quotes)."
+        )
+    if "ffmpeg_path" in config and not isinstance(config["ffmpeg_path"], str):
+        raise RuntimeError(
+            f"{where}: ffmpeg_path={config['ffmpeg_path']!r} must be a string "
+            f"(a quoted path)."
+        )
+
+
 def _validate_replay(config: dict[str, Any], *, where: str) -> None:
     """Phase 12.B / 14.C: range-check the `[replay]` sub-table.
 
@@ -493,6 +510,13 @@ class AppSettings:
     # always built — they're the only path for disk_low / recording_error
     # warnings and for transient transport messages.
     ui_show_diagnostics: bool = False
+    # Network diagnostics (`app/core/network_diagnostics.py`): NIC counters,
+    # per-camera ping, NDI sender visibility and link speed, written to the
+    # log as `net ...` lines plus a context line when a feed is lost. Cheap
+    # and passive, so on by default; `[diagnostics] network = false` turns it
+    # off and `network_interval_seconds` sets the sampling period.
+    network_diagnostics: bool = True
+    network_diagnostics_interval_seconds: float = 2.0
     # Rows from optional [[feeds]] in TOML; empty means use legacy [source] only.
     feeds_table_rows: list[dict[str, Any]] = field(default_factory=list)
     # Pre-match camera layout, keyed by feed_id, layered over the feeds
@@ -512,6 +536,15 @@ class AppSettings:
     # here (see `app/config/challenge_options.py`).
     challenge_categories: tuple[str, ...] = DEFAULT_CATEGORIES
     challenge_outcomes: tuple[str, ...] = DEFAULT_OUTCOMES
+    # [post_process] block — how "Post-process & Exit" turns the recorded
+    # MKV segments into MP4s (see `app/tools/mp4_encode.py`).
+    # `gpu = true` decodes on the Intel iGPU and encodes on the NVIDIA GPU
+    # when a short test encode shows they work, falling back to the CPU per
+    # file; `false` encodes on the CPU only.
+    post_process_gpu: bool = True
+    # Where ffmpeg is, when it is not on PATH or in C:/msys64/ucrt64/bin
+    # (ffprobe is looked for in the same folder). None means search.
+    post_process_ffmpeg_path: Path | None = None
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> "AppSettings":
@@ -684,6 +717,19 @@ class AppSettings:
         if "show_diagnostics" in ui_config:
             settings.ui_show_diagnostics = bool(ui_config["show_diagnostics"])
 
+        # [diagnostics] block — network diagnostics logging.
+        diagnostics_config = cls._as_dict(data.get("diagnostics"))
+        if "network" in diagnostics_config:
+            settings.network_diagnostics = bool(diagnostics_config["network"])
+        if "network_interval_seconds" in diagnostics_config:
+            interval = float(diagnostics_config["network_interval_seconds"])
+            if interval < 0.5:
+                raise RuntimeError(
+                    "[diagnostics]: network_interval_seconds must be at least 0.5, "
+                    f"got {interval}."
+                )
+            settings.network_diagnostics_interval_seconds = interval
+
         # [challenge] block — categories and outcomes for the challenge
         # details screen. A missing key keeps the built-in list.
         challenge_config = cls._as_dict(data.get("challenge"))
@@ -699,6 +745,17 @@ class AppSettings:
             max_length=OUTCOME_MAX_LENGTH,
             default=DEFAULT_OUTCOMES,
         )
+
+        # [post_process] block — GPU use and ffmpeg location for the
+        # in-app "Post-process & Exit" encode.
+        post_process_config = cls._as_dict(data.get("post_process"))
+        if post_process_config:
+            _validate_post_process(post_process_config, where="[post_process]")
+            if "gpu" in post_process_config:
+                settings.post_process_gpu = post_process_config["gpu"]
+            ffmpeg_raw = str(post_process_config.get("ffmpeg_path", "")).strip()
+            if ffmpeg_raw:
+                settings.post_process_ffmpeg_path = Path(ffmpeg_raw)
 
         # Phase 12.B / 14.C: [replay] block — frame-step button
         # cadence and rewind-button duration.

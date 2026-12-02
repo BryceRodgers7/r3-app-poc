@@ -1,9 +1,11 @@
 """`plays.json` sidecar per game (Phase 8.D, updated in 14.A/14.E).
 
 For each game in a finalized session, write a single
-`<session>/processed/<game_subdir>/plays.json` describing the
-operator-marked clips. Editors and scoring tools consume the JSON
-to seek inside the matching `<feed>.mp4` produced by Phase 8.B.
+`<session>/processed/<date>_<time>_game<N>_plays.json` describing the
+operator-marked clips. It sits beside that game's MP4s
+(`<date>_<time>_game<N>_<camera>.mp4`), which editors and scoring tools
+seek inside using the JSON. There is no per-game folder; the date, time
+and game number in the filename say which game it belongs to.
 
 Phase 14.A: the data source is the new `clips` table. Every clip
 type is emitted (pre-game, play, timeout, challenge) along with the
@@ -32,6 +34,10 @@ Shape::
       ]
     }
 
+The `game_subdir` field inside the JSON still names the recording
+folder (`game_NNN`) the clips came from, so the payload is unchanged
+even though the file is no longer in a folder of that name.
+
 `start_seconds` is **game-relative** (zero is the first clip's
 start). `length_seconds` is the clip's duration.
 `auto_closed_on_crash` clips are included normally — the JSON
@@ -51,19 +57,40 @@ from pathlib import Path
 
 from app.core.models import Clip
 from app.storage.metadata_db import MetadataDb
+from app.tools import mp4_encode
 from app.tools.post_session_processor import PROCESSED_DIRNAME
 
 LOGGER = logging.getLogger(__name__)
 
-PLAYS_SIDECAR_FILENAME = "plays.json"
+# The sidecar's filename ends with this: `<date>_<time>_game<N>_plays.json`.
+PLAYS_SIDECAR_FILENAME = mp4_encode.PLAYS_SIDECAR_SUFFIX
+
+
+def plays_sidecar_path(
+    session_path: Path, game_subdir: str, *, prefix: str | None = None
+) -> Path:
+    """Where `game_subdir`'s sidecar goes: `processed/<prefix>_game<N>_plays.json`.
+
+    `prefix` is the `<date>_<time>` part of the MP4 names, read from
+    `session.json` unless the caller already has it (so a loop over several
+    games reads the manifest once).
+    """
+    if prefix is None:
+        manifest = mp4_encode.read_manifest(session_path) or {}
+        prefix = mp4_encode.filename_prefix(session_path, manifest)
+    return mp4_encode.plays_sidecar_path(
+        session_path / PROCESSED_DIRNAME, prefix, game_subdir
+    )
 
 
 def write_plays_sidecar(
     db: MetadataDb,
     session_path: Path,
     game_subdir: str,
+    *,
+    prefix: str | None = None,
 ) -> Path:
-    """Write `<session>/processed/<game_subdir>/plays.json`.
+    """Write `<session>/processed/<date>_<time>_game<N>_plays.json`.
 
     Always writes (overwrites any existing file) — the JSON is small,
     deterministic, and a regenerate-on-every-run policy is simpler
@@ -78,9 +105,8 @@ def write_plays_sidecar(
         game_subdir=game_subdir,
         clips=clips,
     )
-    output_dir = session_path / PROCESSED_DIRNAME / game_subdir
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / PLAYS_SIDECAR_FILENAME
+    output_path = plays_sidecar_path(session_path, game_subdir, prefix=prefix)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
@@ -105,9 +131,13 @@ def write_plays_sidecars_for_session(
     need to re-scan the recording folder.
     """
     written: list[Path] = []
+    manifest = mp4_encode.read_manifest(session_path) or {}
+    prefix = mp4_encode.filename_prefix(session_path, manifest)
     for game_subdir in sorted(set(game_subdirs)):
         try:
-            written.append(write_plays_sidecar(db, session_path, game_subdir))
+            written.append(
+                write_plays_sidecar(db, session_path, game_subdir, prefix=prefix)
+            )
         except Exception:
             LOGGER.exception(
                 "failed to write plays sidecar for %s", game_subdir

@@ -27,9 +27,21 @@ After the recording app has been **shut down** and the session is **finalized**,
 
 Dependencies:
 
-- **ffmpeg** must be installed and either on PATH or passed via `--ffmpeg-path`. On MSYS2 UCRT64:
+- **ffmpeg and ffprobe** must be installed and either on PATH or passed via `--ffmpeg-path`. On MSYS2 UCRT64:
   `pacman -S mingw-w64-ucrt-x86_64-ffmpeg`
-  Default install location is `C:\msys64\ucrt64\bin\ffmpeg.exe`.
+  Default install location is `C:\msys64\ucrt64\bin\ffmpeg.exe`, which is also searched when ffmpeg is not on PATH.
+
+The same encoder runs three ways, all through `app/tools/mp4_encode.py`:
+
+- **In the app**: the operator window's **Post-process & Exit** link (`run_post_process`). Before it stops the recording it checks that ffmpeg/ffprobe and the metadata database are usable; if not, it says why in a message box and changes nothing, so the operator can fix the setting and try again. It then asks for confirmation (a big **Return to game** button and a small **Process & Quit** one). Once processing is under way, the video on both windows goes blank and the feeds stop. While encoding, the dialog shows which file is running and which path is in use (Intel + NVIDIA GPUs, NVIDIA only, or the CPU). Configure it in `app_settings.toml`:
+
+  ```toml
+  [post_process]
+  gpu = true                                         # false = CPU only
+  ffmpeg_path = "C:/msys64/ucrt64/bin/ffmpeg.exe"    # only if not on PATH
+  ```
+- **`python -m app.tools.post_session_processor`** (below): DB-aware, also writes `plays.json` and the `export_artifacts` rows.
+- **`python -m app.tools.mp4_encode <session>`** (or `python tools/make_mp4.py <session>`): needs no database, only the session folder. It also marks the session `finalized`. Use `--all` for every session, `--dry-run` to preview. It does not write `plays.json`. You can copy `app/tools/mp4_encode.py` alone to another PC; it needs only Python and ffmpeg.
 
 Usage:
 
@@ -40,7 +52,7 @@ python -m app.tools.post_session_processor <session_path> [options]
 Examples (Windows / Git Bash):
 
 ```
-# Default — print plan, encode each (game, feed) to <session>/processed/<game>/<feed>.mp4
+# Default — print plan, encode each (game, feed) to <session>/processed/<date>_<time>_game<N>_<camera>.mp4
 python -m app.tools.post_session_processor C:/SportsReplay/sessions/session_118 --ffmpeg-path C:/msys64/ucrt64/bin/ffmpeg.exe
 
 # Plan only, no encoding
@@ -57,21 +69,24 @@ python -m app.tools.post_session_processor C:/SportsReplay/sessions/session_118
 Behavior:
 
 - **Refuses to run** on sessions in any state other than `finalized`. Use the recording app's recovery dialog to finalize a `dirty` / `stopped` session first.
-- **File-locks** the session directory via `<session>/.processing.lock` so concurrent processors fail-fast. If the previous run crashed, delete the lock file manually and retry.
-- **Encodes** to H.264 (libx264, `-preset medium -crf 23`) + AAC (128 kbps), MP4 container.
-- **Output**: `<session_path>/processed/<game_NNN>/<feed_id>.mp4` per (game, feed). Existing outputs are overwritten (`-y`).
-- **Idempotent re-runs (Phase 8.C)**: every export attempt persists a row into the `export_artifacts` SQLite table. A subsequent run skips any `(kind, game, feed)` triple that already has a `success` row — no wasted encode time. Failed attempts are retried automatically on re-run; pass `--force` to ignore prior successes too.
+- **File-locks** the session directory via `<session>/.processing.lock` (shared with `mp4_encode`) so concurrent runs fail-fast. The lock holds the owner's PID; a lock left by a crashed run is reclaimed automatically.
+- **Encodes** to H.264 High 4.1 + AAC (128 kbps), limited-range yuv420p, `+faststart`, capped at 5 Mbps. By default it decodes on the Intel iGPU (`mjpeg_qsv`) and encodes on the NVIDIA GPU (`h264_nvenc`); a one-second test encode at start decides whether each GPU path works, and each file falls back to the next path (NVENC with CPU decode, then x264 on the CPU) if it fails. `--no-gpu` forces the CPU.
+- **Checks before and after**: refuses to encode a game if any of its segments is unreadable (ffmpeg's concat would silently cut it out), skips 0-byte leftover segments, trims the audio-only prefix that games after the first start with, and discards an output whose length does not match the segments. The MP4 is written as `*.partial.mp4` and renamed only once it passes, so a crash never leaves a truncated file under the real name.
+- **Output**: flat in `<session_path>/processed/`, one file per (game, camera): `<date>_<time>_game<N>_<camera short name>.mp4` (date and time are the match's, camera names come from `session.json`), plus `<date>_<time>_game<N>_plays.json` per game. There are no per-game folders.
+- **Idempotent re-runs (Phase 8.C)**: every export attempt persists a row into the `export_artifacts` SQLite table. A subsequent run skips any `(kind, game, feed)` triple that already has a `success` row **and** whose MP4 is still on disk; a success row whose file was deleted is re-encoded. Failed attempts are retried automatically on re-run; pass `--force` to ignore prior successes too.
+- **Session state**: the in-app path leaves `session.json` alone (the session state machine finalizes it on quit). `mp4_encode` marks a `dirty` or `finalized` session `finalized` when every output succeeded.
 - **Exit codes:** `0` — all artifacts encoded (or all skipped, or `--dry-run`); `1` — one or more artifacts failed; `2` — pre-flight failure (validation, missing DB, missing ffmpeg, lock held).
 
 Options:
 
 - `--dry-run` — print the export plan and exit without encoding.
 - `--force` — re-encode every artifact even when a prior `success` row exists.
-- `--ffmpeg-path PATH` — override ffmpeg binary location (otherwise `shutil.which("ffmpeg")`).
+- `--ffmpeg-path PATH` — override ffmpeg binary location (otherwise PATH, then `C:/msys64/ucrt64/bin`).
+- `--no-gpu` — encode on the CPU only.
 - `--metadata-db PATH` — override DB location (default `<session_path>/../../metadata.db`, i.e. `<base_data_dir>/metadata.db`).
 - `-v` / `--verbose` — DEBUG-level logging.
 
-Phase 8 (✅ shipped end-to-end) produces a long-form MP4 per `(game, feed)` plus a `<game_NNN>/plays.json` sidecar per game describing the operator-marked play boundaries (`play_number`, `start_seconds` game-relative, `length_seconds`). Downstream tooling consumes the JSON to navigate the matching MP4. There are no short-clip MP4 outputs — that requirement was dropped in favor of the JSON sidecar + long-form MP4 combination. See [docs/r3_app_architecture.md](docs/r3_app_architecture.md) Phase 7 / 8 sequencing notes for details.
+Phase 8 (✅ shipped end-to-end) produces a long-form MP4 per `(game, feed)` plus a `<date>_<time>_game<N>_plays.json` sidecar per game describing the operator-marked play boundaries (`play_number`, `start_seconds` game-relative, `length_seconds`). Downstream tooling consumes the JSON to navigate the matching MP4. There are no short-clip MP4 outputs — that requirement was dropped in favor of the JSON sidecar + long-form MP4 combination. See [docs/r3_app_architecture.md](docs/r3_app_architecture.md) Phase 7 / 8 sequencing notes for details.
 
 ## Performance acceptance harness (Phase 11.D)
 

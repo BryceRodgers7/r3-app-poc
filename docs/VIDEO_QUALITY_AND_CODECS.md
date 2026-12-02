@@ -31,7 +31,7 @@ NDI source (near-lossless, full res)
    │   ── STAGE 2: MJPEG q85 intra-frame encode ──────────────────
    ▼
 .mkv segments (MJPEG-in-MKV, the "master")
-   │   ── STAGE 3: ffmpeg libx264 CRF 23, 4:2:0 re-encode ────────
+   │   ── STAGE 3: ffmpeg H.264 (cq/CRF 23, ≤5 Mbps), 4:2:0 re-encode ──
    ▼
 .mp4 deliverable (H.264)
 ```
@@ -89,21 +89,33 @@ The `quality` value is operator-tunable via
 
 ### Stage 3 — post-processing re-encode (generational loss)
 
-`app/tools/long_form_export.py:81-86` re-encodes every segment into the
-final MP4:
+`app/tools/mp4_encode.py` (used by both the in-app "Post-process & Exit"
+and the stand-alone encoder) re-encodes every segment into the final MP4.
+It tries the best available path per file and falls back down the list:
 
-```python
-_DEFAULT_VIDEO_CODEC_ARGS = (
-    "-c:v", "libx264",
-    "-preset", "medium",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p",
-)
-```
+| Profile | Decode | Encode | Settings |
+|---|---|---|---|
+| `qsv+nvenc` | Intel iGPU (`mjpeg_qsv`) | NVIDIA `h264_nvenc` | `-preset p3 -rc vbr -cq 23 -b:v 0` |
+| `nvenc` | CPU | NVIDIA `h264_nvenc` | same |
+| `cpu` | CPU | `libx264` | `-preset fast -crf 23` |
 
-- **CRF 23** is libx264's default — a size/quality balance, *not*
+All three add `-maxrate 5000k -bufsize 10000k -profile:v high -level <L>
+-pix_fmt yuv420p`, AAC 128 kbps and `-movflags +faststart`, and convert the
+MJPEG master's full range to limited range (`-color_range tv`) so players do
+not show it washed out. Resolution and frame rate are left as recorded.
+
+`<L>`, the H.264 level, is chosen from the first segment's picture size and
+frame rate (`h264_level` in `mp4_encode.py`): 4.1 up to 1080p30, 4.2 for
+1080p60, 5.1 / 5.2 for 4K, and 4.2 if the segment cannot be probed. It must
+cover the picture: NVENC refuses to open an encoder at a level that is too
+low (`Could not open encoder: Invalid argument`), which, with a fixed 4.1, made
+both GPU profiles fail on every 1080p60 session (2026-12-01, `session_039`)
+and every camera silently fell back to the CPU at about 3x realtime.
+
+- **CRF/CQ 23** is the x264 default — a size/quality balance, *not*
   visually lossless. CRF ≈ 18 is generally considered near-transparent;
-  23 is noticeably softer, especially on motion (i.e. sports).
+  23 is noticeably softer, especially on motion (i.e. sports). The 5 Mbps
+  `-maxrate` cap also limits quality on fast 1080p motion.
 - **`-pix_fmt yuv420p`** forces 4:2:0 chroma. (MJPEG masters are
   already 4:2:0 — see the NV12 (4:2:0) encode caps in `pipeline_manager.py
   _recording_encode_caps_string` — so for the current MJPEG path this
@@ -145,7 +157,7 @@ secondary.
 |---|---|---|
 | 1 — ingest downscale | Raise `target_frame_width/height/fps` | May tax preview/record paths; was capped for the Python-fed path. Measure first. |
 | 2 — MJPEG master | Raise `mjpeg.quality` toward 95 | Larger segments, more disk. |
-| 3 — MP4 re-encode | Lower export CRF (e.g. 18), or `-preset slower` | Bigger files, slower encode. No code surface for this yet — it's hardcoded in `long_form_export.py`. |
+| 3 — MP4 re-encode | Lower export CRF/CQ (e.g. 18), raise `-maxrate`, or use a slower preset | Bigger files, slower encode. No config surface yet — the values are constants at the top of `app/tools/mp4_encode.py` (`_CPU_VIDEO_ARGS`, `_GPU_VIDEO_ARGS`, and the `-maxrate` in `encode_args`). |
 | 3 — alt. | Stream-copy instead of re-encode | Only if an H.264 deliverable isn't required and the player tolerates MJPEG-in-MP4; loses the "standard delivery codec" property. |
 
 The highest-leverage fix is almost always **Stage 1** (resolution),
@@ -232,13 +244,13 @@ The Phase 11.B implementation was kept but made unreachable:
 
 `r3_app_architecture.md` calls the post-session processor "the
 canonical path" to ProRes/DNxHR. **That is the intended design, not
-the current behavior.** Today `app/tools/long_form_export.py`
-hardcodes `libx264` / `aac` (Stage 3 above) and has **no ProRes/DNxHR
+the current behavior.** Today `app/tools/mp4_encode.py`
+emits only H.264 (NVENC or `libx264`) / `aac` (Stage 3 above) and has **no ProRes/DNxHR
 output path** — the encoder-factory rows feed the *GStreamer recording
 branch*, not the *ffmpeg post-processor*, which are separate code.
 
 To actually deliver ProRes/DNxHR archive masters, someone would need
-to add codec selection to `long_form_export._build_ffmpeg_args` —
+to add a profile to `mp4_encode.PROFILES` / `encode_args` —
 e.g. `-c:v prores_ks -profile:v 3` or `-c:v dnxhd -profile dnxhr_hq`
 into a `.mov`. This is viable and low-risk because the post-processor:
 
@@ -260,7 +272,7 @@ controls how faithfully the master is preserved.**
 | Use | ProRes / DNxHR viable? | Why |
 |---|---|---|
 | **Live recording** | **No** | qtmux refuses late audio pads in the live-Start pattern; software-only encode doesn't scale to multi-feed. Reverted in 11.B; blocked at config load. |
-| **Export / archive** | **Yes, in principle** | Offline, single-pass, no live muxer timing, software encode acceptable. **But not implemented** — `long_form_export.py` only emits H.264 today. |
+| **Export / archive** | **Yes, in principle** | Offline, single-pass, no live muxer timing, software encode acceptable. **But not implemented** — `mp4_encode.py` only emits H.264 today. |
 
 If the goal is to address the tester's quality complaint, switching the
 **live** codec is the wrong lever (it's blocked, and MJPEG-q95 closes
@@ -279,5 +291,6 @@ feature, but it is not a quality fix.
   ProRes/DNxHR as export-only.
 - `app/media/encoder_factory.py` — the (live-path) encoder selection,
   with the software-only ProRes/DNxHR comments.
-- `app/tools/long_form_export.py` — the post-session ffmpeg transcode
-  (currently H.264-only).
+- `app/tools/mp4_encode.py` — the post-session ffmpeg transcode engine
+  (currently H.264-only); `app/tools/long_form_export.py` wraps it with
+  the plan and database layer.

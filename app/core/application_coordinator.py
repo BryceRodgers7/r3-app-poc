@@ -76,6 +76,7 @@ from app.core.health_events import HealthSeverity, default_log as default_health
 from app.core.playback_controller import PlaybackController
 from app.core.recording_state import RecordingState
 from app.core.session_state import SessionState
+from app.core.network_diagnostics import build_network_diagnostics
 from app.core.telemetry import TelemetryHub
 from app.media.feed_runtime import FeedRuntime
 from app.media.source_interface import PipelineMode
@@ -1105,6 +1106,37 @@ class ApplicationCoordinator:
             for segment in loaded.all_for_feed(feed_id):
                 self.segment_index.add(segment)
 
+    def stop_live_video(self) -> None:
+        """Blank both windows' video and stop every feed, for post-processing.
+
+        Called once Post-process & Exit has started processing. That screen
+        only leads to quitting, so nothing here can be restarted: previews,
+        NDI input and replay all stop, and later operator actions are ignored.
+        Recording must already be stopped. `shutdown()` still runs at exit
+        and repeats these stops, which are all safe to repeat.
+        """
+        if getattr(self, "_shutting_down", False):
+            return
+        self._shutting_down = True
+        LOGGER.info("post-processing: stopping live video on all feeds")
+        # Blank first, so the tiles never show a frozen picture while the
+        # pipelines are torn down.
+        self.referee_renderer.blank()
+        self.operator_renderer.blank()
+        # Telemetry before the feeds, so feeds stopped on purpose aren't
+        # sampled as outages.
+        self.telemetry_hub.stop()
+        self.referee_controller.shutdown()
+        self.operator_controller.shutdown()
+        for runtime in self._feed_runtimes.values():
+            try:
+                runtime.stop()
+            except Exception:
+                LOGGER.exception(
+                    "stop_live_video: stop raised for feed=%s", runtime.feed.feed_id
+                )
+        LOGGER.info("post-processing: live video stopped")
+
     def shutdown(self) -> None:
         """Stop playback sessions and feed runtimes.
 
@@ -1323,6 +1355,17 @@ def build_default_application_coordinator(
             runtime.request_encoder_software_fallback
         )
         feed_runtimes[feed.feed_id] = runtime
+
+    # NIC counters, per-camera ping and NDI sender visibility, logged as
+    # `net ...` lines and summarised when a feed is lost. The hub starts and
+    # stops it with the rest of telemetry. See docs/NETWORK_DIAGNOSTICS.md.
+    network_diagnostics = build_network_diagnostics(
+        feed_registry.get_enabled_feeds(),
+        enabled=settings.network_diagnostics,
+        interval_seconds=settings.network_diagnostics_interval_seconds,
+    )
+    if network_diagnostics is not None:
+        telemetry_hub.set_network_diagnostics(network_diagnostics)
 
     return ApplicationCoordinator(
         settings=settings,

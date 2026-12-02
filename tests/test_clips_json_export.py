@@ -22,6 +22,19 @@ from app.tools.clips_json_export import (
 )
 
 
+def _write_manifest(session_path: Path) -> None:
+    """Match date/time are what name the sidecar: 2026-11-28_1900_game<N>_plays.json."""
+    (session_path / "session.json").write_text(
+        json.dumps({
+            "session_id": session_path.name,
+            "state": "finalized",
+            "created_at": "2026-11-28T12:00:00+00:00",
+            "match": {"date": "2026-11-28", "scheduled_start_time": "19:00"},
+        }),
+        encoding="utf-8",
+    )
+
+
 def _new_db_with_session(tmp: str) -> MetadataDb:
     db = MetadataDb(Path(tmp) / "metadata.db")
     db.create_session(
@@ -67,6 +80,7 @@ class PlaysSidecarShapeTests(unittest.TestCase):
         self._temp_dir = TemporaryDirectory()
         self.session_path = Path(self._temp_dir.name) / "session_001"
         self.session_path.mkdir(parents=True, exist_ok=True)
+        _write_manifest(self.session_path)
         self.db = _new_db_with_session(self._temp_dir.name)
 
     def tearDown(self) -> None:
@@ -90,7 +104,8 @@ class PlaysSidecarShapeTests(unittest.TestCase):
 
         path = write_plays_sidecar(self.db, self.session_path, "game_001")
         self.assertTrue(path.exists())
-        self.assertEqual(path.name, PLAYS_SIDECAR_FILENAME)
+        self.assertEqual(path.name, "2026-11-28_1900_game1_plays.json")
+        self.assertTrue(path.name.endswith(PLAYS_SIDECAR_FILENAME))
 
         payload = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(payload["session_id"], "session_001")
@@ -192,15 +207,30 @@ class PlaysSidecarShapeTests(unittest.TestCase):
             payload["clips"][0],
         )
 
-    def test_sidecar_path_under_processed_game_subdir(self) -> None:
+    def test_sidecar_sits_flat_in_processed_named_for_its_game(self) -> None:
         _seed_clip(self.db, game_subdir="game_002", clip_number=0,
                    clip_type=CLIP_TYPE_PRE_GAME,
                    start_ns=0, end_ns=400_000_000)
         path = write_plays_sidecar(self.db, self.session_path, "game_002")
         expected = (
-            self.session_path / "processed" / "game_002" / PLAYS_SIDECAR_FILENAME
+            self.session_path / "processed" / "2026-11-28_1900_game2_plays.json"
         )
         self.assertEqual(path, expected)
+        # No per-game folder is created, and the payload still says which
+        # recording folder the clips came from.
+        self.assertFalse((self.session_path / "processed" / "game_002").exists())
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8"))["game_subdir"], "game_002"
+        )
+
+    def test_sidecar_falls_back_to_creation_time_without_match_details(self) -> None:
+        (self.session_path / "session.json").write_text(
+            json.dumps({"state": "finalized",
+                        "created_at": "2026-11-28T12:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        path = write_plays_sidecar(self.db, self.session_path, "game_001")
+        self.assertRegex(path.name, r"^\d{4}-\d{2}-\d{2}_\d{4}_game1_plays\.json$")
 
     def test_idempotent_rewrite(self) -> None:
         # Writing twice produces the same output. Second call
@@ -223,6 +253,7 @@ class WriteForSessionTests(unittest.TestCase):
         self._temp_dir = TemporaryDirectory()
         self.session_path = Path(self._temp_dir.name) / "session_001"
         self.session_path.mkdir(parents=True, exist_ok=True)
+        _write_manifest(self.session_path)
         self.db = _new_db_with_session(self._temp_dir.name)
 
     def tearDown(self) -> None:
@@ -246,13 +277,18 @@ class WriteForSessionTests(unittest.TestCase):
         for p in written:
             self.assertTrue(p.exists())
 
+        processed = self.session_path / "processed"
+        self.assertEqual(
+            sorted(p.name for p in written),
+            ["2026-11-28_1900_game1_plays.json", "2026-11-28_1900_game2_plays.json"],
+        )
+        self.assertEqual(sorted(p.name for p in processed.iterdir()),
+                         sorted(p.name for p in written))   # nothing else, no folders
         g1 = json.loads(
-            (self.session_path / "processed" / "game_001"
-             / PLAYS_SIDECAR_FILENAME).read_text(encoding="utf-8")
+            (processed / "2026-11-28_1900_game1_plays.json").read_text(encoding="utf-8")
         )
         g2 = json.loads(
-            (self.session_path / "processed" / "game_002"
-             / PLAYS_SIDECAR_FILENAME).read_text(encoding="utf-8")
+            (processed / "2026-11-28_1900_game2_plays.json").read_text(encoding="utf-8")
         )
         self.assertEqual(g1["clip_count"], 1)
         self.assertEqual(g1["play_count"], 0)

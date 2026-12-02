@@ -34,23 +34,31 @@ ingest API has to enforce tenant isolation from day one.
 ## What gets uploaded
 
 The post-session processor already writes the upload set to
-`sessions/session_NNN/processed/game_NNN/`:
+`sessions/session_NNN/processed/`. The folder is flat: there are no per-game
+folders, and the date, time and game number are in each filename (taken from
+the session's match details):
 
-- `<feed>.mp4` per camera (libx264, CRF 23)
-- `plays.json`
+- `<date>_<time>_game<N>_<camera>.mp4` per camera and game (H.264 High, level 4.1 up to
+  1080p30 and 4.2 for 1080p60; AAC, `+faststart`)
+- `<date>_<time>_game<N>_plays.json` per game
 
 Rules:
 
 - Upload only `processed/`. Never upload the raw `.mkv` segments.
-- Each game also gets a `manifest.json` containing the pre-match details
+- Each game also gets a manifest (`<date>_<time>_game<N>_manifest.json`, to be
+  written by the uploader) containing the pre-match details
   (venue, Team A, Team B), session and game IDs, camera names, each file's
   size, SHA-256 and duration, and the `challenges.json` contents.
 - The manifest is the contract with the future web app and catalog, so the two
   phases stay decoupled.
-- **Web playback gap:** `long_form_export.py` does not appear to set
-  `-movflags +faststart`. Without it, browsers cannot seek or start playback
-  until the whole file has downloaded. Fix this in the export, because the
-  shared server cannot remux (see "Shared-host limits").
+- **Web playback:** the export sets `-movflags +faststart` (the MP4's index
+  precedes its media data), so browsers can seek and start playback before the
+  whole file has downloaded. This matters because the shared server cannot
+  remux (see "Shared-host limits"). `mp4_encode.py` produces it for both the
+  in-app and stand-alone paths.
+- A `*.partial.mp4` or `.processing.lock` in `processed/` or the session folder
+  means an encode is running or was interrupted; the uploader must not send
+  `.partial.mp4` files.
 
 ## What changes on shared hosting
 
@@ -139,7 +147,7 @@ Test in U0:
   extending `export_artifacts`.)
 - Lists only finalized, post-processed sessions and games.
 - **Strictly one file at a time.** Per game: all camera MP4s first, then
-  `plays.json` and `manifest.json` last as the commit marker.
+  that game's plays and manifest files last as the commit marker.
 - Crash, power loss or dropped connection resumes from the last good offset.
   Failures retry with backoff. Finished files are skipped on re-run.
 - **Idempotent:** game key is `(tenant, install, session_id, game_subdir)`, so

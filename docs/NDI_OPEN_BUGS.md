@@ -246,7 +246,8 @@ produce these.
 | Stale "Unable to connect to source." | Set once in `PlaybackController.initialize` and never cleared; shows on any tile that has no replay frame. Clear it when a feed connects |
 | False error at startup | `recording_branch_saturated` (ERROR) can fire while feeds connect, before any recording. The queue drains in about 3 s and nothing is lost. May no longer happen now the record valve is closed at startup |
 | `audio_missing` warning timing | The check now runs from the ingest probe, since the record branch's probe no longer sees buffers before Start |
-| Pre-existing test failures | `test_long_form_export` `MainCliEncodingTests` (2 tests), `test_returns_only_dirty_sessions`, `test_disk_log_emits_after_set_path`, and on Python 3.12 `test_sampler_totals_reach_snapshot`. The first two fail on the original code too |
+| Pre-existing test failures | `test_returns_only_dirty_sessions`, `test_disk_log_emits_after_set_path`, and on Python 3.12 `test_sampler_totals_reach_snapshot`. The first two fail on the original code too. (`test_long_form_export` `MainCliEncodingTests` used to be listed here; those tests were rewritten for the `mp4_encode` engine and pass.) |
+| Intermittent test-process crash | `tests/test_native_yuv.py::test_splitmuxsink_rotates_with_the_fix_and_not_without` sometimes kills the whole Python process with Windows `0xc0000374` (heap corruption) inside GStreamer, about 1 run in 8 when the file is run alone. The runner prints no summary and exits 127 under Git Bash. Seen on Python 3.14 (MSYS2 UCRT64) and unrelated to the export code: it reproduces with that file alone. `python -X faulthandler -m unittest ...` shows the stack |
 
 ### 3.1 Choppy 1x replay
 

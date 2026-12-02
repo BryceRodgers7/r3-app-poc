@@ -741,6 +741,172 @@ class LatencyRegistryTests(unittest.TestCase):
         self.assertEqual(snaps["segment_write_video"].count, 1)
 
 
+class FeedMetricsSourceTimingTests(unittest.TestCase):
+    """`source_age_ms` / `source_gap_max_ms`: stall timing finer than the 5 s fps average."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock(1000.0)
+        self.metrics = FeedMetrics("cam_a", "Cam A", clock=self.clock)
+
+    def _frames(self, count: int, period: float) -> None:
+        for _ in range(count):
+            self.metrics.tick_source()
+            self.clock.advance(period)
+
+    def test_before_any_frame_age_is_unknown_and_gap_is_zero(self) -> None:
+        snap = self.metrics.snapshot()
+        self.assertEqual(snap.source_age_ms, -1.0)
+        self.assertEqual(snap.source_gap_max_ms, 0.0)
+
+    def test_steady_frames_report_their_spacing_and_a_small_age(self) -> None:
+        self._frames(8, 0.25)
+        snap = self.metrics.snapshot()
+        self.assertAlmostEqual(snap.source_gap_max_ms, 250.0)
+        self.assertAlmostEqual(snap.source_age_ms, 250.0)
+
+    def test_age_grows_while_the_feed_is_stalled(self) -> None:
+        self._frames(4, 0.25)
+        self.clock.advance(4.0)
+        # 0.25 (the last frame's own spacing) + 4.0 since it arrived.
+        self.assertAlmostEqual(self.metrics.snapshot().source_age_ms, 4250.0)
+
+    def test_a_micro_stall_inside_a_healthy_average_is_visible(self) -> None:
+        self._frames(4, 0.25)
+        self.clock.advance(0.5)  # a 750 ms gap between two frames
+        self._frames(1, 0.0)
+        self.assertAlmostEqual(self.metrics.snapshot().source_gap_max_ms, 750.0)
+
+    def test_the_first_frame_after_a_stall_reports_the_whole_stall(self) -> None:
+        self._frames(4, 0.25)
+        self.clock.advance(12.0)
+        self.metrics.tick_source()
+        snap = self.metrics.snapshot()
+        self.assertAlmostEqual(snap.source_gap_max_ms, 12250.0)
+        self.assertAlmostEqual(snap.source_age_ms, 0.0)
+
+    def test_a_reported_gap_expires_after_about_two_seconds(self) -> None:
+        self._frames(4, 0.25)
+        self.clock.advance(12.0)
+        self.metrics.tick_source()
+        self.clock.advance(1.0)
+        self.assertGreater(self.metrics.snapshot().source_gap_max_ms, 12000.0)
+        self.clock.advance(1.5)
+        self.assertEqual(self.metrics.snapshot().source_gap_max_ms, 0.0)
+
+    def test_the_ingest_rate_is_unchanged_by_the_timing_state(self) -> None:
+        self._frames(8, 0.25)
+        self.assertGreater(self.metrics.snapshot().source_fps, 0.0)
+
+
+class _FakeDiagnostics:
+    def __init__(self, context: str = "nic_rx_mbps_last8=[31.0,0.0]", *, raises: bool = False) -> None:
+        self.context = context
+        self.raises = raises
+        self.asked: list[str] = []
+        self.started = 0
+        self.stopped = 0
+
+    def context_for(self, feed_id: str) -> str:
+        self.asked.append(feed_id)
+        if self.raises:
+            raise RuntimeError("diagnostics broke")
+        return self.context
+
+    def start(self) -> None:
+        self.started += 1
+        if self.raises:
+            raise RuntimeError("cannot start")
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+
+class TelemetryHubLostContextTests(unittest.TestCase):
+    """The one context line logged when a feed is declared lost."""
+
+    def setUp(self) -> None:
+        reset_latency_registry()
+        self.health_log = HealthEventLog()
+
+    def _lose(self, hub: TelemetryHub, ticks: int = FEED_LOST_ZERO_SAMPLES):
+        with self.assertLogs("app.core.telemetry", level="WARNING") as captured:
+            for _ in range(ticks):
+                hub._log_all_snapshots()
+        return [line for line in captured.output if "feed_lost diagnostics" in line]
+
+    def test_the_context_line_carries_pipeline_and_network_state(self) -> None:
+        diagnostics = _FakeDiagnostics()
+        hub = TelemetryHub(health_log=self.health_log)
+        hub.register("cam_a", "Cam A")
+        hub.set_network_diagnostics(diagnostics)
+        lines = self._lose(hub)
+        self.assertEqual(len(lines), 1)
+        for expected in ("feed_id=cam_a", "zero_ingest_samples=3", "src_age_ms=-1",
+                         "qrec=0/0", "nic_rx_mbps_last8=[31.0,0.0]"):
+            self.assertIn(expected, lines[0])
+        self.assertEqual(diagnostics.asked, ["cam_a"])
+
+    def test_it_is_logged_once_per_outage_not_every_tick(self) -> None:
+        hub = TelemetryHub(health_log=self.health_log)
+        hub.register("cam_a", "Cam A")
+        hub.set_network_diagnostics(_FakeDiagnostics())
+        self.assertEqual(len(self._lose(hub, ticks=FEED_LOST_ZERO_SAMPLES + 6)), 1)
+
+    def test_it_is_logged_with_a_state_machine_before_the_transition(self) -> None:
+        log = HealthEventLog()
+        hub = TelemetryHub(health_log=log)
+        hub.register("cam_a", "Cam A")
+        state = make_feed_state_machine("cam_a", "Cam A")
+        state.force(FeedState.LIVE)
+        hub.register_feed_state("cam_a", state)
+        hub.set_network_diagnostics(_FakeDiagnostics())
+        self.assertEqual(len(self._lose(hub, ticks=FEED_LOST_ZERO_SAMPLES + 4)), 1)
+        self.assertIs(state.state, FeedState.DISCONNECTED)
+
+    def test_without_diagnostics_the_line_says_so(self) -> None:
+        hub = TelemetryHub(health_log=self.health_log)
+        hub.register("cam_a", "Cam A")
+        self.assertIn("net_diag=off", self._lose(hub)[0])
+
+    def test_a_failing_diagnostics_provider_cannot_block_the_verdict(self) -> None:
+        hub = TelemetryHub(health_log=self.health_log)
+        hub.register("cam_a", "Cam A")
+        hub.set_network_diagnostics(_FakeDiagnostics(raises=True))
+        lines = self._lose(hub)
+        self.assertIn("net_diag=error", lines[0])
+        self.assertTrue(self.health_log.has_open_event(category="feed_lost", feed_id="cam_a"))
+
+    def test_the_regular_telemetry_line_gains_the_timing_fields(self) -> None:
+        hub = TelemetryHub(health_log=self.health_log)
+        hub.register("cam_a", "Cam A")
+        with self.assertLogs("app.core.telemetry", level="INFO") as captured:
+            hub._log_all_snapshots()
+        line = next(l for l in captured.output if "telemetry feed_id=cam_a" in l)
+        self.assertIn("src_age_ms=-1 src_gap_max_ms=0", line)
+        # Fields appended, not reordered: existing parsers of the line keep working.
+        self.assertIn("qrec_s=0.0 src_age_ms", line)
+
+
+class TelemetryHubDiagnosticsLifecycleTests(unittest.TestCase):
+    def test_hub_starts_and_stops_the_diagnostics_with_itself(self) -> None:
+        diagnostics = _FakeDiagnostics()
+        hub = TelemetryHub()
+        hub.set_network_diagnostics(diagnostics)
+        hub.start(lambda interval, callback: (lambda: None))
+        self.assertEqual(diagnostics.started, 1)
+        hub.stop()
+        self.assertEqual(diagnostics.stopped, 1)
+
+    def test_a_diagnostics_that_cannot_start_does_not_stop_telemetry(self) -> None:
+        diagnostics = _FakeDiagnostics(raises=True)
+        hub = TelemetryHub()
+        hub.set_network_diagnostics(diagnostics)
+        with self.assertLogs("app.core.telemetry", level="WARNING"):
+            hub.start(lambda interval, callback: (lambda: None))
+        hub.stop()
+        self.assertEqual(diagnostics.stopped, 1)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     unittest.main()

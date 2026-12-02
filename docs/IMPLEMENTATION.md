@@ -1083,8 +1083,9 @@ drawn over the video — all on-feed chrome was removed (see §11.5).
 
 The "Replay Play" transport seeks to the currently-open play's
 `start_session_time_ns` (clamped defensively to the per-game replay
-scope's earliest). Phase 8.D writes one `<game>/plays.json` sidecar
-per game during post-session processing.
+scope's earliest). Phase 8.D writes one
+`<date>_<time>_game<N>_plays.json` sidecar per game during
+post-session processing.
 
 ---
 
@@ -1278,10 +1279,11 @@ canonical reference. Quick visual:
         game_002/
           ndi_main/
             segment_00000.mkv
-      processed/                 # post-session processor output
-        game_001/
-          ndi_main.mp4
-          plays.json
+      processed/                 # post-session processor output (flat)
+        2026-11-28_1900_game1_Main_Cam.mp4     # <date>_<time>_game<N>_<camera>.mp4
+        2026-11-28_1900_game1_plays.json       # one per game, beside its MP4s
+        2026-11-28_1900_game2_Main_Cam.mp4
+        2026-11-28_1900_game2_plays.json
       quarantine/                # created on demand by recovery
         ndi_main/
           segment_00007.mkv
@@ -1301,7 +1303,18 @@ Key invariants (from §6.2.1):
   something needs quarantining.
 - `logs/` is created up front by `FileManager.create_session_paths`.
 - `processed/` is created by the post-session processor; not present
-  during recording.
+  during recording. There is no per-game folder: the date, time and
+  game number are in each filename, taken from the `match` block of
+  `session.json` (falling back to the session's creation time), and the
+  camera part is the manifest's `short_name` (or the feed id).
+  `mp4_encode.mp4_output_path` / `plays_sidecar_path` are the only
+  places that build these names.
+- A `*.partial.mp4` only exists while an encode is running; the final
+  name appears by atomic rename after the output's length has been
+  checked against the segments, so any non-empty `.mp4` is complete.
+- `.processing.lock` (PID inside) is shared by the in-app processor,
+  `post_session_processor` and `mp4_encode`; a lock whose PID is dead
+  is reclaimed.
 
 ---
 
@@ -1338,6 +1351,31 @@ signature of the `ndisrc` `timestamp-mode` problem in
 [NDI_LOW_FPS_INVESTIGATION.md](NDI_LOW_FPS_INVESTIGATION.md). The
 mode is per-feed (`[[feeds]] ndi_timestamp_mode`, default
 `receive-time-vs-timestamp` via `NDIReceiver`).
+
+`FeedMetrics.tick_source` also records the time between ingest frames.
+The 1Hz line ends with `src_age_ms` (how long since the last frame; grows
+by ~1000 per tick during a stall, -1 before the first frame) and
+`src_gap_max_ms` (longest gap in the last ~2 s; the first line after a
+stall ends reports the stall's full length). `source_fps` is a 5 s
+average and smears a stall's start; these do not.
+
+**Network diagnostics.** `app/core/network_diagnostics.py`, attached with
+`TelemetryHub.set_network_diagnostics` and started / stopped by the hub's
+own `start()` / `stop()`, samples on background threads (the Qt thread
+only reads results under a lock): NIC rate, discards, errors, TCP
+retransmits and UDP errors from `netstat`; a long-running `ping` child
+per NDI sender, aimed at the machine name in the NDI source name;
+adapter link speed from `Get-NetAdapter`. It must not touch NDI itself
+(a second NDI context in the process made the app hang at exit, see
+NETWORK_DIAGNOSTICS.md). It logs
+`net ...` lines and, when the hub declares a feed lost, one
+`feed_lost diagnostics` WARNING that joins the pipeline side (`src_age_ms`,
+recording queue) with the network side (`context_for`), which is how an
+"packets stopped" outage is told from an "ingest thread blocked" one
+([NDI_OPEN_BUGS.md](NDI_OPEN_BUGS.md) §1). Settings: `[diagnostics]`.
+Everything is stdlib plus child processes: `ctypes` is not guaranteed to
+load on the target PCs. How to read the output:
+[NETWORK_DIAGNOSTICS.md](NETWORK_DIAGNOSTICS.md).
 
 **Invariants worth knowing before refactoring the hub:**
 
@@ -1841,9 +1879,38 @@ current behavior; on the architecture-doc "Still open" list.
   - `segment_replay_store.py` — replay query layer over the index.
   - `session_recovery.py` — dirty marking, segment validation,
     `find_next_*_index` helpers.
-- **`app/tools/`** — post-session processor entry points
-  (`post_session_processor.py`, `long_form_export.py`,
-  `plays_json_export.py`).
+- **`app/tools/`** — post-session processor entry points.
+  `mp4_encode.py` is the encode engine (stdlib-only, imports nothing
+  from the rest of `app`, also runnable on its own): ffmpeg lookup,
+  GPU/CPU profile selection, segment checks, the audio-leak trim,
+  verified atomic output, the session lock and output naming.
+  `long_form_export.py` wraps it with the plan/DB layer
+  (`LongFormExporter`, `export_all`, `export_artifacts` rows);
+  `post_session_processor.py` builds the plan and is the CLI and the
+  in-app entry (`run_post_process`, with `preflight_post_process` as its
+  cheap pre-check); `clips_json_export.py` writes the `plays.json`
+  sidecars.
+
+  In-app flow: the operator window's "Post-process & Exit" link calls
+  `preflight_post_process` **before** it stops the recording (a missing
+  ffmpeg/ffprobe or metadata DB shows a message box and changes
+  nothing), then asks (`PostProcessConfirmDialog`: a big default "Return
+  to game" and a small "Process & Quit"; window-modal, so the referee
+  window stays usable; it warns about a game still recording or an
+  unsaved challenge). Only on "Process & Quit" does it stop the
+  recording and open `PostProcessDialog`, whose `PostProcessWorker`
+  (QThread) runs `run_post_process`. The dialog emits
+  `processing_started` on the worker's first status line (or on success
+  with nothing to encode), which calls
+  `ApplicationCoordinator.stop_live_video`: both windows' tiles are
+  blanked for good, then telemetry, both playback controllers and every
+  `FeedRuntime` (preview and NDI input) are stopped. There is no way
+  back; `shutdown()` repeats the stops at exit. Settings come
+  from `[post_process]` in `app_settings.toml` (`gpu`, `ffmpeg_path`).
+  The worker emits `status` as each item starts (two lines: the item,
+  then the encode path), `progress` after each item, and `finished_run`
+  once. The GPU test encode (~1 s) runs when the first item that needs
+  encoding starts, so a re-run with everything already done skips it.
 - **`app/ui/`** — `MainWindow` (re-used for referee + operator with
   flags), `operator_controls_widget` / `referee_controls_widget`,
   `jog_wheel` (referee transport), `multi_feed_video_panel`,

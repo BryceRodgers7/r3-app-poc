@@ -4,9 +4,10 @@ Two surfaces locked in:
 
   - SQLite schema + CRUD (`insert_export_artifact`,
     `export_artifacts_for_session`, `successful_artifact_keys`).
-  - `export_all`'s idempotency layer: prior `success` rows make the
-    next run skip; `--force` ignores the skip set; failed attempts
-    don't block retries.
+  - `export_all`'s idempotency layer: a prior `success` row makes the
+    next run skip, provided its MP4 is still on disk and non-empty (a
+    deleted file is re-encoded); `--force` ignores the skip set; failed
+    attempts don't block retries.
 """
 
 from __future__ import annotations
@@ -206,21 +207,39 @@ class IdempotencyTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(r.status == EXPORT_STATUS_SUCCESS for r in rows))
 
-    def test_second_run_skips_already_successful_artifacts(self) -> None:
-        items = [_plan_item(game_subdir="game_001")]
-        # Pre-seed a success row.
+    def _seed_success_row(self, output_path: Path) -> None:
         self.db.insert_export_artifact(ExportArtifact(
             session_id="session_001",
             kind=EXPORT_KIND_LONG_FORM,
             game_subdir="game_001",
             feed_id="ndi_main",
-            output_path="/tmp/out.mp4",
+            output_path=str(output_path),
             status=EXPORT_STATUS_SUCCESS,
             started_at="2026-04-29T00:00:00+00:00",
             finalized_at="2026-04-29T00:01:00+00:00",
             size_bytes=100,
             duration_ns=4_000_000_000,
         ))
+
+    def _success_exporter(self) -> mock.Mock:
+        exporter = mock.Mock(spec=LongFormExporter)
+        exporter.export.side_effect = lambda plan_item, _segs: ExportResult(
+            plan_item=plan_item,
+            status="success",
+            output_path=plan_item.output_path,
+            size_bytes=100,
+            started_at="2026-04-29T01:00:00+00:00",
+            finalized_at="2026-04-29T01:01:00+00:00",
+        )
+        return exporter
+
+    def test_second_run_skips_already_successful_artifacts(self) -> None:
+        out = Path(self._temp_dir.name) / "processed" / "game1_cam.mp4"
+        out.parent.mkdir(parents=True)
+        out.write_bytes(b"mp4")
+        items = [_plan_item(game_subdir="game_001", output_path=out)]
+        # Pre-seed a success row for an MP4 that is still on disk.
+        self._seed_success_row(out)
         exporter = mock.Mock(spec=LongFormExporter)
         results = export_all(
             exporter, items, segment_paths_for=lambda i: [],
@@ -232,6 +251,52 @@ class IdempotencyTests(unittest.TestCase):
         # No new DB row was inserted (the pre-existing one stays).
         rows = self.db.export_artifacts_for_session("session_001")
         self.assertEqual(len(rows), 1)
+
+    def test_success_row_without_the_mp4_on_disk_is_re_encoded(self) -> None:
+        # The operator deleted the file (or it never reached the disk the
+        # row claims): the row alone must not hide the missing deliverable.
+        out = Path(self._temp_dir.name) / "processed" / "game1_cam.mp4"
+        items = [_plan_item(game_subdir="game_001", output_path=out)]
+        self._seed_success_row(out)
+        exporter = self._success_exporter()
+        with self.assertLogs("app.tools.long_form_export", level="WARNING") as logs:
+            results = export_all(
+                exporter, items, segment_paths_for=lambda i: [],
+                db=self.db, session_id="session_001",
+            )
+        exporter.export.assert_called_once()
+        self.assertEqual([r.status for r in results], ["success"])
+        self.assertTrue(any("missing" in line for line in logs.output))
+        self.assertEqual(len(self.db.export_artifacts_for_session("session_001")), 2)
+
+    def test_success_row_with_an_empty_file_is_re_encoded(self) -> None:
+        out = Path(self._temp_dir.name) / "processed" / "game1_cam.mp4"
+        out.parent.mkdir(parents=True)
+        out.write_bytes(b"")
+        items = [_plan_item(game_subdir="game_001", output_path=out)]
+        self._seed_success_row(out)
+        exporter = self._success_exporter()
+        results = export_all(
+            exporter, items, segment_paths_for=lambda i: [],
+            db=self.db, session_id="session_001",
+        )
+        exporter.export.assert_called_once()
+        self.assertEqual([r.status for r in results], ["success"])
+
+    def test_mp4_on_disk_without_a_row_is_encoded_not_assumed(self) -> None:
+        # Only a recorded success row lets export_all skip; a stray file is
+        # re-encoded (the engine writes via .partial and renames over it).
+        out = Path(self._temp_dir.name) / "processed" / "game1_cam.mp4"
+        out.parent.mkdir(parents=True)
+        out.write_bytes(b"mp4")
+        items = [_plan_item(game_subdir="game_001", output_path=out)]
+        exporter = self._success_exporter()
+        results = export_all(
+            exporter, items, segment_paths_for=lambda i: [],
+            db=self.db, session_id="session_001",
+        )
+        exporter.export.assert_called_once()
+        self.assertEqual([r.status for r in results], ["success"])
 
     def test_force_re_encodes_even_with_prior_success(self) -> None:
         items = [_plan_item(game_subdir="game_001")]

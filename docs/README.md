@@ -36,6 +36,11 @@ Begin Game (cause found, fix on a branch awaiting real-app verification),
 its footage going unindexed, choppy replay, exit hanging inside the NDI
 library, how to reproduce them, and the test traps that fake failures.
 
+A feed that stalls mid-game, and you need to know whether the **network**
+or the **app** stopped? [`NETWORK_DIAGNOSTICS.md`](NETWORK_DIAGNOSTICS.md)
+explains the `net ...` and `feed_lost diagnostics` log lines and how to
+read them.
+
 ### "I'm refactoring the GStreamer pipeline"
 
 1. [`GSTREAMER_INVARIANTS.md`](GSTREAMER_INVARIANTS.md) — first.

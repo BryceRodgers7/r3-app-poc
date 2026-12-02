@@ -1,38 +1,45 @@
 """Phase 8.B — long-form MP4 export tests.
 
-Real ffmpeg invocation isn't required to lock in the encoder's
-contract. These tests instead:
+The encoding itself (argument building, GPU/CPU profiles, the audio-leak
+trim, length verification, atomic output) lives in `app/tools/mp4_encode.py`
+and is tested in `tests/test_mp4_encode.py`. These tests cover what
+`long_form_export` adds around it:
 
-  - Verify ffmpeg arg construction by inspecting `_build_ffmpeg_args`.
-  - Verify concat-list format by reading the temp file ffmpeg would
-    receive (via a `subprocess.run` patch that captures the args).
-  - Verify success / failure / missing-ffmpeg paths against a stubbed
-    `subprocess.run`.
+  - `LongFormExporter` locating ffmpeg/ffprobe and choosing its profiles.
+  - `export` turning an engine outcome into an `ExportResult`.
+  - The CLI (`post_session_processor.main`) exit codes.
+  - The whole in-app path (`run_post_process`) against real ffmpeg, which
+    is skipped when ffmpeg cannot be found.
 
-A live ffmpeg integration test is skipped here — that lives outside
-unit-test scope (manual verification or a future end-to-end harness).
+Everything else stubs `mp4_encode._run`, so no GPU or ffmpeg is needed.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import unittest
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from app.core.models import (
+    CLIP_TYPE_PRE_GAME,
+    EXPORT_STATUS_SUCCESS,
+    SEGMENT_STATE_COMPLETE,
+    Clip,
+    Segment,
+)
+from app.storage.metadata_db import MetadataDb
+from app.tools import mp4_encode
 from app.tools.long_form_export import (
     ExportResult,
     FfmpegNotFoundError,
     LongFormExporter,
-    _format_concat_line,
-    _probe_audio_leak_seconds,
     export_all,
 )
-from app.tools.post_session_processor import LongFormPlanItem
+from app.tools.post_session_processor import LongFormPlanItem, run_post_process
 
 
 def _plan_item(
@@ -52,11 +59,19 @@ def _plan_item(
     )
 
 
+def _fake_binaries(directory: Path) -> Path:
+    """Placeholder ffmpeg + ffprobe files; returns the ffmpeg path."""
+    suffix = ".exe" if os.name == "nt" else ""
+    ffmpeg = directory / f"ffmpeg{suffix}"
+    ffmpeg.write_bytes(b"")
+    (directory / f"ffprobe{suffix}").write_bytes(b"")
+    return ffmpeg
+
+
 class FfmpegResolutionTests(unittest.TestCase):
     def test_explicit_path_used_when_exists(self) -> None:
         with TemporaryDirectory() as tmp:
-            ffmpeg = Path(tmp) / "ffmpeg.exe"
-            ffmpeg.write_bytes(b"")
+            ffmpeg = _fake_binaries(Path(tmp))
             exporter = LongFormExporter(ffmpeg_path=ffmpeg)
             self.assertEqual(exporter.ffmpeg_path, ffmpeg.resolve())
 
@@ -65,356 +80,207 @@ class FfmpegResolutionTests(unittest.TestCase):
             LongFormExporter(ffmpeg_path=Path("/nonexistent/ffmpeg.exe"))
         self.assertIn("does not exist", str(cm.exception))
 
+    def test_ffprobe_is_required_alongside_ffmpeg(self) -> None:
+        # The unreadable-segment check and the length check both need it.
+        with TemporaryDirectory() as tmp:
+            suffix = ".exe" if os.name == "nt" else ""
+            ffmpeg = Path(tmp) / f"ffmpeg{suffix}"
+            ffmpeg.write_bytes(b"")
+            with mock.patch("app.tools.mp4_encode.shutil.which", return_value=None):
+                with self.assertRaises(FfmpegNotFoundError) as cm:
+                    LongFormExporter(ffmpeg_path=ffmpeg)
+            self.assertIn("ffprobe", str(cm.exception))
+
     def test_path_lookup_when_no_override(self) -> None:
         # `shutil.which` returns whatever the OS PATH lookup yielded;
         # `Path()` normalizes, so compare via Path equality (avoids
         # "/" vs "\\" portability issues on Windows).
-        with mock.patch("app.tools.long_form_export.shutil.which") as which:
+        with mock.patch("app.tools.mp4_encode.shutil.which") as which:
             which.return_value = "/fake/bin/ffmpeg"
             exporter = LongFormExporter()
             self.assertEqual(exporter.ffmpeg_path, Path("/fake/bin/ffmpeg"))
 
     def test_missing_ffmpeg_raises_with_install_hint(self) -> None:
-        with mock.patch("app.tools.long_form_export.shutil.which") as which:
-            which.return_value = None
+        with mock.patch("app.tools.mp4_encode.shutil.which", return_value=None), \
+                mock.patch.object(mp4_encode, "FALLBACK_FFMPEG_DIRS", ()):
             with self.assertRaises(FfmpegNotFoundError) as cm:
                 LongFormExporter()
             self.assertIn("not found", str(cm.exception))
             self.assertIn("pacman", str(cm.exception))
 
 
-class FfmpegArgsTests(unittest.TestCase):
+class ProfileSelectionTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Build an exporter without touching the filesystem; bypass
-        # the resolver since we just want to inspect arg construction.
-        self.exporter = LongFormExporter.__new__(LongFormExporter)
-        self.exporter._ffmpeg_path = Path("/fake/ffmpeg")
-        self.exporter._ffprobe_path = None
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.ffmpeg = _fake_binaries(Path(self._tmp.name))
 
-    def test_args_include_concat_demuxer_and_codecs(self) -> None:
-        concat_path = Path("/tmp/concat.txt")
-        output_path = Path("/tmp/out.mp4")
-        args = self.exporter._build_ffmpeg_args(concat_path, output_path)
-        self.assertEqual(args[0], str(Path("/fake/ffmpeg")))
-        self.assertIn("-f", args)
-        self.assertIn("concat", args)
-        # `-safe 0` allows absolute paths in the concat list.
-        self.assertIn("-safe", args)
-        idx = args.index("-safe")
-        self.assertEqual(args[idx + 1], "0")
-        # H.264 + AAC are the MP4 codec defaults.
-        self.assertIn("libx264", args)
-        self.assertIn("aac", args)
-        # `-y` overwrites existing output (8.C will skip via DB instead).
-        self.assertIn("-y", args)
-        # Output path is the last positional.
-        self.assertEqual(args[-1], str(output_path))
+    def test_pinned_profiles_skip_the_gpu_probe(self) -> None:
+        with mock.patch("app.tools.long_form_export.plan_profiles") as plan:
+            exporter = LongFormExporter(ffmpeg_path=self.ffmpeg, profiles=("cpu",))
+            self.assertEqual(exporter.profiles, ("cpu",))
+        plan.assert_not_called()
 
-    def test_args_include_input_concat_list(self) -> None:
-        concat_path = Path("/tmp/concat.txt")
-        args = self.exporter._build_ffmpeg_args(
-            concat_path,
-            Path("/tmp/out.mp4"),
+    def test_profiles_are_worked_out_lazily_and_once(self) -> None:
+        with mock.patch(
+            "app.tools.long_form_export.plan_profiles",
+            return_value=("qsv+nvenc", "nvenc", "cpu"),
+        ) as plan:
+            exporter = LongFormExporter(ffmpeg_path=self.ffmpeg)
+            plan.assert_not_called()   # constructing (or a --dry-run) costs nothing
+            self.assertEqual(exporter.profiles, ("qsv+nvenc", "nvenc", "cpu"))
+            exporter.profiles
+        plan.assert_called_once()
+        self.assertTrue(plan.call_args.kwargs["gpu"])
+
+    def test_gpu_false_is_passed_through(self) -> None:
+        with mock.patch(
+            "app.tools.long_form_export.plan_profiles", return_value=("cpu",)
+        ) as plan:
+            LongFormExporter(ffmpeg_path=self.ffmpeg, gpu=False).profiles
+        self.assertFalse(plan.call_args.kwargs["gpu"])
+
+
+class FakeEngine:
+    """Stands in for ffmpeg/ffprobe at the engine's three subprocess seams."""
+
+    def __init__(self, *, returncode: int = 0, stderr: str = "",
+                 fail_gpu: bool = False, segment_seconds: float = 4.0,
+                 output_seconds: float = 8.0) -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+        self.fail_gpu = fail_gpu
+        self.segment_seconds = segment_seconds
+        self.output_seconds = output_seconds
+        self.commands: list[list[str]] = []
+        self.concat_lists: list[str] = []
+        self.concat_paths: list[Path] = []
+
+    def run(self, command, **kwargs):
+        command = list(command)
+        self.commands.append(command)
+        concat_path = Path(command[command.index("-i") + 1])
+        self.concat_paths.append(concat_path)
+        self.concat_lists.append(concat_path.read_text(encoding="utf-8"))
+        rc = self.returncode
+        if self.fail_gpu and "h264_nvenc" in command:
+            rc = 1
+        if rc != 0:
+            return subprocess.CompletedProcess(command, rc, "", self.stderr or "gpu failed")
+        Path(command[-1]).write_bytes(b"x" * 100)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def probe(self, ffprobe, path):
+        return self.output_seconds if Path(path).suffix == ".mp4" else self.segment_seconds
+
+    def patch(self):
+        return mock.patch.multiple(
+            mp4_encode,
+            _run=self.run,
+            probe_duration=self.probe,
+            probe_audio_leak=lambda ffprobe, segment: 0.0,
+            probe_video_format=lambda ffprobe, segment: (1920, 1080, 30.0),
         )
-        # `-i <list>` must appear between the concat demuxer flags
-        # and the codec flags.
-        idx = args.index("-i")
-        self.assertEqual(args[idx + 1], str(concat_path))
-
-    def test_args_include_avoid_negative_ts_make_zero(self) -> None:
-        # Bug regression (post-session-147 follow-up): MP4 outputs for
-        # games beyond the first within a single app run must start at
-        # timestamp 0. Each `recording/<game_NNN>/` subtree's segment
-        # files inherit PTS from the GStreamer pipeline's running
-        # clock, which keeps ticking across Stop/Start cycles. Without
-        # `-avoid_negative_ts make_zero` the encoded MP4 starts at
-        # whatever PTS game N's first segment has (e.g. 0:42 if game 1
-        # ran for 42 seconds), and players show the timeline offset.
-        args = self.exporter._build_ffmpeg_args(
-            Path("/tmp/concat.txt"),
-            Path("/tmp/out.mp4"),
-        )
-        self.assertIn("-avoid_negative_ts", args)
-        idx = args.index("-avoid_negative_ts")
-        self.assertEqual(args[idx + 1], "make_zero")
-
-    def test_default_args_omit_skip_seek(self) -> None:
-        # When no audio leak is detected (game 1 baseline, or ffprobe
-        # missing), no `-ss` should appear — preserves the original
-        # path so game 1's output is byte-equivalent.
-        args = self.exporter._build_ffmpeg_args(
-            Path("/tmp/concat.txt"),
-            Path("/tmp/out.mp4"),
-        )
-        self.assertNotIn("-ss", args)
-
-    def test_skip_seconds_emits_output_side_seek(self) -> None:
-        # Bug regression (game-2-blank-prefix): for games 2+ within a
-        # single app run, splitmuxsink's first segment receives audio
-        # buffers queued during the inter-game downtime ahead of the
-        # first post-resume video frame. `-avoid_negative_ts make_zero`
-        # alone shifts streams by the smallest first PTS (audio's),
-        # leaving video starting at +downtime_seconds (visible as a
-        # blank prefix and a non-zero start time). The fix probes seg 0
-        # for the audio→video gap and emits `-ss <gap>` *after* `-i` to
-        # discard the leak before the encoder.
-        args = self.exporter._build_ffmpeg_args(
-            Path("/tmp/concat.txt"),
-            Path("/tmp/out.mp4"),
-            skip_seconds=32.024,
-        )
-        self.assertIn("-ss", args)
-        ss_idx = args.index("-ss")
-        # Output-side `-ss` must follow `-i <list>` and precede the
-        # codec args — input-side `-ss` (before `-i`) is rejected by
-        # the concat demuxer.
-        self.assertGreater(ss_idx, args.index("-i"))
-        self.assertLess(ss_idx, args.index("libx264"))
-        self.assertEqual(float(args[ss_idx + 1]), 32.024)
-
-
-class ConcatListFormatTests(unittest.TestCase):
-    def test_simple_path(self) -> None:
-        # `Path.__str__` uses the platform separator; the concat-line
-        # format wraps that string verbatim. Test against the Path's
-        # string form so the assertion holds on Windows + POSIX.
-        path = Path("/tmp/segment_00000.mkv")
-        self.assertEqual(_format_concat_line(path), f"file '{path}'\n")
-
-    def test_path_with_apostrophe_escaped(self) -> None:
-        # Defensive: ffmpeg's concat demuxer wraps paths in single
-        # quotes; embedded apostrophes must be escaped as `'\''`.
-        path = Path("/tmp/it's a path.mkv")
-        expected = f"file '{str(path).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n"
-        self.assertEqual(_format_concat_line(path), expected)
-
-
-class ProbeAudioLeakTests(unittest.TestCase):
-    """Verify `_probe_audio_leak_seconds` interprets ffprobe JSON correctly."""
-
-    def _fake_run(self, ffprobe_stdout: str, returncode: int = 0):
-        def fake(args, capture_output, text, timeout, check):
-            return subprocess.CompletedProcess(
-                args=args, returncode=returncode,
-                stdout=ffprobe_stdout, stderr="",
-            )
-        return fake
-
-    def _seg(self, tmp: Path) -> Path:
-        seg = tmp / "seg.mkv"
-        seg.write_bytes(b"")
-        return seg
-
-    def test_returns_zero_when_ffprobe_missing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            self.assertEqual(_probe_audio_leak_seconds(None, seg), 0.0)
-
-    def test_returns_zero_when_segment_missing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            self.assertEqual(
-                _probe_audio_leak_seconds(
-                    Path(tmp) / "ffprobe", Path(tmp) / "missing.mkv"
-                ),
-                0.0,
-            )
-
-    def test_detects_leak_above_threshold(self) -> None:
-        # Real session_177 numbers: audio first PTS 68.643s, video
-        # first PTS 100.667s — a 32.024s leak from the inter-game
-        # downtime that produced the blank-prefix bug.
-        payload = json.dumps({
-            "streams": [
-                {"codec_type": "audio", "start_time": "68.643000"},
-                {"codec_type": "video", "start_time": "100.667000"},
-            ]
-        })
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run",
-                self._fake_run(payload),
-            ):
-                leak = _probe_audio_leak_seconds(Path(tmp) / "ffprobe", seg)
-            self.assertAlmostEqual(leak, 32.024, places=3)
-
-    def test_below_threshold_returns_zero(self) -> None:
-        # Game 1 baseline: ~23ms priming offset. Below the 50ms
-        # threshold so the trim should be skipped.
-        payload = json.dumps({
-            "streams": [
-                {"codec_type": "video", "start_time": "8.000000"},
-                {"codec_type": "audio", "start_time": "8.023000"},
-            ]
-        })
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run",
-                self._fake_run(payload),
-            ):
-                leak = _probe_audio_leak_seconds(Path(tmp) / "ffprobe", seg)
-            self.assertEqual(leak, 0.0)
-
-    def test_video_starts_before_audio_returns_zero(self) -> None:
-        # No leak — video starts first. Negative deltas must clamp to 0
-        # so we never seek backward.
-        payload = json.dumps({
-            "streams": [
-                {"codec_type": "video", "start_time": "5.000000"},
-                {"codec_type": "audio", "start_time": "5.100000"},
-            ]
-        })
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run",
-                self._fake_run(payload),
-            ):
-                leak = _probe_audio_leak_seconds(Path(tmp) / "ffprobe", seg)
-            self.assertEqual(leak, 0.0)
-
-    def test_missing_audio_stream_returns_zero(self) -> None:
-        payload = json.dumps({
-            "streams": [
-                {"codec_type": "video", "start_time": "5.000000"},
-            ]
-        })
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run",
-                self._fake_run(payload),
-            ):
-                leak = _probe_audio_leak_seconds(Path(tmp) / "ffprobe", seg)
-            self.assertEqual(leak, 0.0)
-
-    def test_ffprobe_failure_returns_zero(self) -> None:
-        with TemporaryDirectory() as tmp:
-            seg = self._seg(Path(tmp))
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run",
-                self._fake_run("garbage", returncode=1),
-            ):
-                leak = _probe_audio_leak_seconds(Path(tmp) / "ffprobe", seg)
-            self.assertEqual(leak, 0.0)
 
 
 class ExportTests(unittest.TestCase):
-    """Drive `LongFormExporter.export` against a stubbed subprocess.run."""
+    """Drive `LongFormExporter.export` against the stubbed engine seams."""
 
-    def _make_exporter(self) -> LongFormExporter:
-        ex = LongFormExporter.__new__(LongFormExporter)
-        ex._ffmpeg_path = Path("/fake/ffmpeg")
-        ex._ffprobe_path = None  # disable leak probe in unit tests
-        return ex
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.ffmpeg = _fake_binaries(self.tmp)
+        self.out = self.tmp / "processed" / "2026-11-28_1900_game1_Cam.mp4"
+        self.segments = []
+        for i in range(2):
+            seg = self.tmp / f"seg_{i:02d}.mkv"
+            seg.write_bytes(b"seg")
+            self.segments.append(seg)
 
-    def test_no_segments_returns_failed(self) -> None:
-        with TemporaryDirectory() as tmp:
-            out = Path(tmp) / "out.mp4"
-            item = _plan_item(output_path=out, segment_paths=())
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run"
-            ) as run:
-                result = self._make_exporter().export(item, [])
-            run.assert_not_called()  # short-circuits before invoking ffmpeg
-            self.assertEqual(result.status, "failed")
-            self.assertIn("no segments", result.error_message)
+    def _exporter(self, profiles=("cpu",)) -> LongFormExporter:
+        return LongFormExporter(ffmpeg_path=self.ffmpeg, profiles=profiles)
 
-    def test_success_path_returns_success_with_size(self) -> None:
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            out = tmp_path / "out.mp4"
-            seg1 = tmp_path / "seg_00.mkv"
-            seg2 = tmp_path / "seg_01.mkv"
-            for seg in (seg1, seg2):
-                seg.write_bytes(b"")
-            item = _plan_item(output_path=out, segment_paths=(seg1, seg2))
+    def test_no_segments_returns_failed_without_running_ffmpeg(self) -> None:
+        item = _plan_item(output_path=self.out)
+        fake = FakeEngine()
+        with fake.patch():
+            result = self._exporter().export(item, [])
+        self.assertEqual(fake.commands, [])
+        self.assertEqual(result.status, "failed")
+        self.assertIn("no segments", result.error_message)
 
-            captured_args: list[list[str]] = []
-            captured_concat: list[str] = []
+    def test_success_returns_size_profile_and_publishes_atomically(self) -> None:
+        item = _plan_item(output_path=self.out, segment_paths=tuple(self.segments))
+        fake = FakeEngine()
+        with fake.patch():
+            result = self._exporter().export(item, self.segments)
 
-            def fake_run(args, capture_output, text, check):
-                captured_args.append(list(args))
-                # Find the `-i` arg → the concat list path.
-                concat_path = Path(args[args.index("-i") + 1])
-                captured_concat.append(concat_path.read_text(encoding="utf-8"))
-                # Simulate successful ffmpeg: write a fake output file.
-                Path(args[-1]).write_bytes(b"x" * 100)
-                return subprocess.CompletedProcess(
-                    args=args, returncode=0, stdout="", stderr=""
-                )
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.output_path, self.out)
+        self.assertEqual(result.size_bytes, 100)
+        self.assertEqual(result.profile, "cpu")
+        self.assertIsNone(result.error_message)
+        self.assertTrue(result.started_at and result.finalized_at)
+        self.assertTrue(self.out.exists())
+        self.assertFalse(self.out.with_suffix(".partial.mp4").exists())
+        # ffmpeg wrote to .partial.mp4; the final name appears only after the check.
+        self.assertTrue(fake.commands[0][-1].endswith(".partial.mp4"))
+        # The concat list named both segments, in order.
+        lines = [l for l in fake.concat_lists[0].splitlines() if l.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("seg_00.mkv", lines[0])
+        self.assertIn("seg_01.mkv", lines[1])
+        # Source files are never modified.
+        self.assertTrue(all(s.read_bytes() == b"seg" for s in self.segments))
 
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run", fake_run
-            ):
-                result = self._make_exporter().export(
-                    item, [seg1, seg2]
-                )
-
-            self.assertEqual(result.status, "success")
-            self.assertEqual(result.output_path, out)
-            self.assertEqual(result.size_bytes, 100)
-            self.assertIsNone(result.error_message)
-            # Concat list listed both segments in order.
-            self.assertEqual(len(captured_concat), 1)
-            lines = [l for l in captured_concat[0].splitlines() if l.strip()]
-            self.assertEqual(len(lines), 2)
-            self.assertIn(str(seg1), lines[0])
-            self.assertIn(str(seg2), lines[1])
-            # Source files unmodified.
-            self.assertEqual(seg1.read_bytes(), b"")
-            self.assertEqual(seg2.read_bytes(), b"")
-
-    def test_failure_path_captures_stderr(self) -> None:
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            out = tmp_path / "out.mp4"
-            seg = tmp_path / "seg_00.mkv"
-            seg.write_bytes(b"")
-            item = _plan_item(output_path=out, segment_paths=(seg,))
-
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run"
-            ) as run:
-                run.return_value = subprocess.CompletedProcess(
-                    args=[],
-                    returncode=1,
-                    stdout="",
-                    stderr="ffmpeg: invalid file foo.mkv",
-                )
-                result = self._make_exporter().export(item, [seg])
-
-            self.assertEqual(result.status, "failed")
-            self.assertIn("returncode=1", result.error_message)
-            self.assertIn("invalid file foo.mkv", result.error_message)
+    def test_failure_captures_stderr_and_publishes_nothing(self) -> None:
+        item = _plan_item(output_path=self.out, segment_paths=tuple(self.segments))
+        fake = FakeEngine(returncode=1, stderr="ffmpeg: invalid file foo.mkv")
+        with fake.patch():
+            result = self._exporter().export(item, self.segments)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("exited 1", result.error_message)
+        self.assertIn("invalid file foo.mkv", result.error_message)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.out.with_suffix(".partial.mp4").exists())
 
     def test_concat_list_cleaned_up_after_run(self) -> None:
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            out = tmp_path / "out.mp4"
-            seg = tmp_path / "seg.mkv"
-            seg.write_bytes(b"")
-            item = _plan_item(output_path=out, segment_paths=(seg,))
+        item = _plan_item(output_path=self.out, segment_paths=tuple(self.segments))
+        fake = FakeEngine()
+        with fake.patch():
+            self._exporter().export(item, self.segments)
+        self.assertEqual(len(fake.concat_paths), 1)
+        self.assertFalse(fake.concat_paths[0].exists())
 
-            captured_concat_path: list[Path] = []
+    def test_failed_gpu_profile_falls_back_and_the_result_says_which_worked(self) -> None:
+        item = _plan_item(output_path=self.out, segment_paths=tuple(self.segments))
+        fake = FakeEngine(fail_gpu=True)
+        with fake.patch():
+            result = self._exporter(profiles=("qsv+nvenc", "nvenc", "cpu")).export(item, self.segments)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.profile, "cpu")
+        self.assertEqual(len(fake.commands), 3)
 
-            def fake_run(args, capture_output, text, check):
-                concat_path = Path(args[args.index("-i") + 1])
-                captured_concat_path.append(concat_path)
-                Path(args[-1]).write_bytes(b"")
-                return subprocess.CompletedProcess(
-                    args=args, returncode=0, stdout="", stderr=""
-                )
+    def test_empty_segment_files_are_not_encoded(self) -> None:
+        empty = self.tmp / "seg_empty.mkv"
+        empty.write_bytes(b"")
+        item = _plan_item(output_path=self.out, segment_paths=(empty,))
+        fake = FakeEngine()
+        with fake.patch():
+            result = self._exporter().export(item, [empty])
+        self.assertEqual(result.status, "failed")
+        self.assertIn("no non-empty segments", result.error_message)
+        self.assertEqual(fake.commands, [])
 
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run", fake_run
-            ):
-                self._make_exporter().export(item, [seg])
-
-            # The concat list file is removed after export, win or lose.
-            self.assertEqual(len(captured_concat_path), 1)
-            self.assertFalse(captured_concat_path[0].exists())
+    def test_wrong_length_output_is_reported_failed(self) -> None:
+        item = _plan_item(output_path=self.out, segment_paths=tuple(self.segments))
+        fake = FakeEngine(output_seconds=3.0)   # segments total 8 s
+        with fake.patch():
+            result = self._exporter().export(item, self.segments)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("3.0s", result.error_message)
+        self.assertFalse(self.out.exists())
 
 
 class ExportAllTests(unittest.TestCase):
@@ -436,7 +302,7 @@ class ExportAllTests(unittest.TestCase):
 
 class MainCliEncodingTests(unittest.TestCase):
     """End-to-end main(): verifies dry-run, ffmpeg-missing, and the
-    success/failure exit codes via stubbed ffmpeg."""
+    success/failure exit codes via the stubbed engine."""
 
     def setUp(self) -> None:
         self._temp_dir = TemporaryDirectory()
@@ -457,13 +323,12 @@ class MainCliEncodingTests(unittest.TestCase):
         (self.session_dir / "session.json").write_text(
             json.dumps(manifest), encoding="utf-8"
         )
-        from app.storage.metadata_db import MetadataDb
         from test_metadata_db_segments import _make_segment  # type: ignore[import-not-found]
 
         recording = self.session_dir / "recording"
-        seg_path = recording / "game_001" / "ndi_main" / "segment_00000.mkv"
-        seg_path.parent.mkdir(parents=True, exist_ok=True)
-        seg_path.write_bytes(b"")
+        self.seg_path = recording / "game_001" / "ndi_main" / "segment_00000.mkv"
+        self.seg_path.parent.mkdir(parents=True, exist_ok=True)
+        self.seg_path.write_bytes(b"seg")
 
         db = MetadataDb(self.db_path)
         try:
@@ -473,7 +338,7 @@ class MainCliEncodingTests(unittest.TestCase):
                 started_at="2026-04-28T00:00:00+00:00",
             )
             db.insert_segment(_make_segment(
-                fragment_index=0, file_path=str(seg_path)
+                fragment_index=0, file_path=str(self.seg_path)
             ))
         finally:
             db.close()
@@ -483,9 +348,7 @@ class MainCliEncodingTests(unittest.TestCase):
 
     def test_dry_run_returns_zero_without_invoking_ffmpeg(self) -> None:
         from app.tools.post_session_processor import main
-        with mock.patch(
-            "app.tools.long_form_export.subprocess.run"
-        ) as run:
+        with mock.patch.object(mp4_encode, "_run") as run:
             rc = main([
                 str(self.session_dir),
                 "--metadata-db", str(self.db_path),
@@ -496,9 +359,8 @@ class MainCliEncodingTests(unittest.TestCase):
 
     def test_missing_ffmpeg_returns_two(self) -> None:
         from app.tools.post_session_processor import main
-        with mock.patch(
-            "app.tools.long_form_export.shutil.which", return_value=None
-        ):
+        with mock.patch("app.tools.mp4_encode.shutil.which", return_value=None), \
+                mock.patch.object(mp4_encode, "FALLBACK_FFMPEG_DIRS", ()):
             rc = main([
                 str(self.session_dir),
                 "--metadata-db", str(self.db_path),
@@ -508,46 +370,214 @@ class MainCliEncodingTests(unittest.TestCase):
     def test_main_returns_zero_when_all_succeed(self) -> None:
         from app.tools.post_session_processor import main
         with TemporaryDirectory() as fakebin_dir:
-            fake_ffmpeg = Path(fakebin_dir) / "ffmpeg.exe"
-            fake_ffmpeg.write_bytes(b"")
-
-            def fake_run(args, capture_output, text, check):
-                # Write a dummy output file so the size lookup succeeds.
-                Path(args[-1]).write_bytes(b"\0" * 256)
-                return subprocess.CompletedProcess(
-                    args=args, returncode=0, stdout="", stderr=""
-                )
-
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run", fake_run
-            ):
+            fake_ffmpeg = _fake_binaries(Path(fakebin_dir))
+            fake = FakeEngine(segment_seconds=4.0, output_seconds=4.0)
+            with fake.patch():
                 rc = main([
                     str(self.session_dir),
                     "--metadata-db", str(self.db_path),
                     "--ffmpeg-path", str(fake_ffmpeg),
+                    "--no-gpu",
                 ])
         self.assertEqual(rc, 0)
+        # One flat MP4 in processed/, no game folder.
+        produced = [p for p in (self.session_dir / "processed").iterdir() if p.suffix == ".mp4"]
+        self.assertEqual(len(produced), 1)
+        self.assertTrue(produced[0].name.endswith("_game1_ndi_main.mp4"))
+        self.assertFalse((self.session_dir / "processed" / "game_001").exists())
 
     def test_main_returns_one_when_some_fail(self) -> None:
         from app.tools.post_session_processor import main
         with TemporaryDirectory() as fakebin_dir:
-            fake_ffmpeg = Path(fakebin_dir) / "ffmpeg.exe"
-            fake_ffmpeg.write_bytes(b"")
-
-            def fake_run(args, capture_output, text, check):
-                return subprocess.CompletedProcess(
-                    args=args, returncode=1, stdout="", stderr="encoding broke"
-                )
-
-            with mock.patch(
-                "app.tools.long_form_export.subprocess.run", fake_run
-            ):
+            fake_ffmpeg = _fake_binaries(Path(fakebin_dir))
+            fake = FakeEngine(returncode=1, stderr="encoding broke")
+            with fake.patch():
                 rc = main([
                     str(self.session_dir),
                     "--metadata-db", str(self.db_path),
                     "--ffmpeg-path", str(fake_ffmpeg),
+                    "--no-gpu",
                 ])
         self.assertEqual(rc, 1)
+
+    def test_no_gpu_flag_reaches_the_exporter(self) -> None:
+        from app.tools.post_session_processor import main
+        with TemporaryDirectory() as fakebin_dir:
+            fake_ffmpeg = _fake_binaries(Path(fakebin_dir))
+            with mock.patch(
+                "app.tools.long_form_export.plan_profiles", return_value=("cpu",)
+            ) as plan, FakeEngine(output_seconds=4.0).patch():
+                main([str(self.session_dir), "--metadata-db", str(self.db_path),
+                      "--ffmpeg-path", str(fake_ffmpeg), "--no-gpu"])
+                self.assertFalse(plan.call_args.kwargs["gpu"])
+            self.assertTrue(mp4_encode.already_encoded(next(
+                (self.session_dir / "processed").glob("*.mp4"))))
+
+
+def _real_tools() -> mp4_encode.Tools | None:
+    try:
+        return mp4_encode.locate_tools()
+    except mp4_encode.FfmpegNotFoundError:
+        return None
+
+
+@unittest.skipUnless(_real_tools(), "ffmpeg/ffprobe not available")
+class InAppPostProcessRealFfmpegTests(unittest.TestCase):
+    """The whole "Post-process & Exit" path, minus the Qt dialog, on real files.
+
+    `run_post_process` is exactly what the dialog's worker thread calls.
+    """
+
+    def setUp(self) -> None:
+        self.tools = _real_tools()
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.session = base / "sessions" / "session_001"
+        self.db_path = base / "metadata.db"
+        camera = self.session / "recording" / "game_001" / "cam_a"
+        camera.mkdir(parents=True)
+        # The live app calls this while the session is still STOPPED.
+        (self.session / "session.json").write_text(json.dumps({
+            "session_id": "session_001",
+            "state": "stopped",
+            "created_at": "2026-11-28T12:00:00+00:00",
+            "match": {"date": "2026-11-28", "scheduled_start_time": "19:00"},
+            "cameras": [{"feed_id": "cam_a", "short_name": "Cam A", "viewport_order": 1}],
+        }), encoding="utf-8")
+        self.db = MetadataDb(self.db_path)
+        self.addCleanup(self.db.close)
+        self.db.create_session(session_id="session_001", source_name="Test",
+                               started_at="2026-11-28T12:00:00+00:00")
+        for i in range(2):
+            path = camera / f"segment_{i:05d}.mkv"
+            self._make_segment(path, seconds=1)
+            self.db.insert_segment(Segment(
+                session_id="session_001", feed_id="cam_a", fragment_index=i,
+                file_path=str(path), codec="mjpeg", container="mkv",
+                start_pts_ns=i * 1_000_000_000, end_pts_ns=(i + 1) * 1_000_000_000,
+                duration_ns=1_000_000_000, frame_count_estimate=30, size_bytes=path.stat().st_size,
+                state=SEGMENT_STATE_COMPLETE, created_at="2026-11-28T12:00:00+00:00",
+                finalized_at="2026-11-28T12:00:01+00:00",
+            ))
+        clip_id = self.db.insert_clip(Clip(
+            session_id="session_001", game_subdir="game_001", clip_number=0,
+            type=CLIP_TYPE_PRE_GAME, play_number=None, marked=False,
+            start_session_time_ns=0, created_at="2026-11-28T12:00:00+00:00",
+        ))
+        self.db.close_clip(clip_id, 2_000_000_000)
+
+    def _make_segment(self, path: Path, *, seconds: int) -> None:
+        subprocess.run(
+            [self.tools.ffmpeg, "-v", "error", "-y",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+             "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=30",
+             "-map", "1:v", "-map", "0:a", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p",
+             "-q:v", "5", "-c:a", "libopus", str(path)],
+            check=True, capture_output=True,
+        )
+
+    def _run(self, **kwargs):
+        progress: list[tuple[int, int, str]] = []
+        result = run_post_process(
+            self.session, metadata_db_path=self.db_path,
+            ffmpeg_path=Path(self.tools.ffmpeg), gpu=False,
+            progress_callback=lambda p, t, c: progress.append((p, t, c)), **kwargs,
+        )
+        return result, progress
+
+    def test_encodes_flat_names_writes_sidecar_and_leaves_the_session_state_alone(self) -> None:
+        result, progress = self._run()
+
+        self.assertTrue(result.success, result.error_message)
+        self.assertEqual((result.succeeded, result.failed, result.skipped), (1, 0, 0))
+        self.assertEqual(progress, [(1, 1, "game_001/cam_a")])
+
+        processed = self.session / "processed"
+        mp4 = processed / "2026-11-28_1900_game1_Cam_A.mp4"
+        self.assertTrue(mp4.exists())
+        duration = mp4_encode.probe_duration(self.tools.ffprobe, mp4)
+        self.assertAlmostEqual(duration, 2.0, delta=0.3)
+        # The plays sidecar is flat too, next to the MP4.
+        sidecar = processed / "2026-11-28_1900_game1_plays.json"
+        self.assertEqual(json.loads(sidecar.read_text())["game_subdir"], "game_001")
+        self.assertEqual(sorted(p.name for p in processed.iterdir()),
+                         [mp4.name, sidecar.name])   # no game folder, no .partial, no lock
+        # session.json belongs to the session state machine, which finalizes it on quit.
+        self.assertEqual(json.loads((self.session / "session.json").read_text())["state"], "stopped")
+        self.assertFalse((self.session / mp4_encode.LOCK_FILENAME).exists())
+        # One persisted success row pointing at the flat file.
+        rows = self.db.export_artifacts_for_session("session_001")
+        self.assertEqual([(r.status, r.output_path) for r in rows],
+                         [(EXPORT_STATUS_SUCCESS, str(mp4))])
+
+    def test_rerun_skips_and_a_deleted_mp4_is_re_encoded(self) -> None:
+        first, _ = self._run()
+        self.assertTrue(first.success)
+        mp4 = next((self.session / "processed").glob("*.mp4"))
+
+        again, _ = self._run()
+        self.assertTrue(again.success)
+        self.assertEqual((again.succeeded, again.skipped), (0, 1))
+
+        mp4.unlink()
+        redo, _ = self._run()
+        self.assertTrue(redo.success)
+        self.assertEqual((redo.succeeded, redo.skipped), (1, 0))
+        self.assertTrue(mp4.exists())
+
+    def test_a_damaged_segment_fails_the_run_and_publishes_nothing(self) -> None:
+        bad = self.session / "recording" / "game_001" / "cam_a" / "segment_00001.mkv"
+        bad.write_bytes(b"this is not a matroska file")
+        result, _ = self._run()
+        self.assertFalse(result.success)
+        self.assertEqual(result.failed, 1)
+        self.assertIn("segment_00001.mkv", result.error_message)
+        self.assertEqual(list((self.session / "processed").glob("*.mp4")), [])
+        self.assertFalse((self.session / mp4_encode.LOCK_FILENAME).exists())
+
+    def test_lock_held_by_a_live_run_is_reported(self) -> None:
+        with mp4_encode.session_lock(self.session):
+            result, _ = self._run()
+        self.assertFalse(result.success)
+        self.assertIn("another run", result.error_message)
+
+    def _run_with_status(self, *, gpu: bool, **kwargs):
+        statuses: list[str] = []
+        result = run_post_process(
+            self.session, metadata_db_path=self.db_path,
+            ffmpeg_path=Path(self.tools.ffmpeg), gpu=gpu,
+            status_callback=statuses.append, **kwargs,
+        )
+        return result, statuses
+
+    def test_status_says_what_is_encoding_and_on_which_path(self) -> None:
+        result, statuses = self._run_with_status(gpu=False)
+        self.assertTrue(result.success, result.error_message)
+        # CPU-only: there is no GPU test to announce.
+        self.assertEqual(statuses, ["Encoding game_001/cam_a (1 of 1)…\nUsing the CPU"])
+
+    def test_a_gpu_run_announces_the_test_encode_before_the_first_item(self) -> None:
+        with mock.patch("app.tools.long_form_export.plan_profiles",
+                        return_value=("cpu",)) as plan:
+            result, statuses = self._run_with_status(gpu=True)
+        self.assertTrue(result.success, result.error_message)
+        plan.assert_called_once()
+        self.assertTrue(plan.call_args.kwargs["gpu"])
+        self.assertEqual(statuses, [
+            "Checking GPU encoders…",
+            "Encoding game_001/cam_a (1 of 1)…\nUsing the CPU",
+        ])
+
+    def test_a_run_with_nothing_to_encode_never_runs_the_gpu_test(self) -> None:
+        first, _ = self._run()
+        self.assertTrue(first.success)
+        with mock.patch("app.tools.long_form_export.plan_profiles") as plan:
+            again, statuses = self._run_with_status(gpu=True)
+        self.assertTrue(again.success)
+        self.assertEqual((again.succeeded, again.skipped), (0, 1))
+        plan.assert_not_called()
+        self.assertEqual(statuses, [])
 
 
 if __name__ == "__main__":

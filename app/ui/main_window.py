@@ -36,6 +36,7 @@ from app.ui.review_seek_bar import ReviewSeekBar
 from app.ui.multi_feed_video_panel import MultiFeedVideoPanel
 from app.ui.operator_controls_widget import OperatorControlsWidget
 from app.ui.play_selector_widget import PlaySelectorWidget
+from app.ui.post_process_confirm_dialog import confirm_post_process
 from app.ui.referee_controls_widget import RefereeControlsWidget
 from app.ui.status_bar_widget import StatusBarWidget, TransientStatusLabel
 from app.ui.theme import WINDOW_BACKGROUND as _WINDOW_BACKGROUND
@@ -108,6 +109,8 @@ class MainWindow(QMainWindow):
         self._challenge_dialog: ChallengeDialog | None = None
         self._is_recording = False
         self._elapsed_timer: QTimer | None = None
+        # Injectable so tests do not drive a real modal box.
+        self.post_process_confirm_fn = confirm_post_process
 
         self.setWindowTitle(window_title or settings.window_title)
         self.resize(1280, 860)
@@ -615,8 +618,9 @@ class MainWindow(QMainWindow):
         return link
 
     def _on_post_process_link_clicked(self, _href: str) -> None:
-        """Phase 14.E: stop recording (if active) and run the in-app
-        post-session processor in a modal progress dialog.
+        """Phase 14.E: confirm, stop recording (if active) and run the
+        in-app post-session processor in a modal progress dialog. Once
+        processing is under way, the video is blanked and the feeds stop.
 
         On success: the dialog's "Close" button quits the app via
         `QApplication.quit()` (which closes both windows and routes
@@ -625,6 +629,7 @@ class MainWindow(QMainWindow):
         still quits — they re-run from the CLI per the existing
         manual workflow.
         """
+        from app.tools.post_session_processor import preflight_post_process
         from app.ui.post_process_dialog import PostProcessDialog
 
         coord = self._application_coordinator
@@ -632,6 +637,25 @@ class MainWindow(QMainWindow):
             LOGGER.warning(
                 "Post-process & Exit clicked with no coordinator attached"
             )
+            return
+        # Check the encoder is usable BEFORE stopping the recording. A missing
+        # ffmpeg would otherwise only be found once the game was already
+        # stopped, with the operator left unable to decide anything.
+        problem = preflight_post_process(
+            metadata_db_path=self._settings.metadata_db_path,
+            ffmpeg_path=self._settings.post_process_ffmpeg_path,
+        )
+        if problem is not None:
+            LOGGER.warning("Post-process & Exit blocked: %s", problem)
+            self._show_post_process_blocked(problem)
+            return
+        challenges = getattr(coord, "challenge_manager", None)
+        if not self.post_process_confirm_fn(
+            self,
+            recording=coord._recording_manager.is_any_recording(),
+            challenge_open=challenges is not None and challenges.is_active,
+        ):
+            LOGGER.info("Post-process & Exit: cancelled, returning to the game")
             return
         # Stop recording synchronously if a game is in flight. Phase
         # 14.E spec: "Block on the recording-stopped signal — the
@@ -655,10 +679,27 @@ class MainWindow(QMainWindow):
         dialog = PostProcessDialog(
             session_path=session_paths.root_dir,
             metadata_db_path=self._settings.metadata_db_path,
+            ffmpeg_path=self._settings.post_process_ffmpeg_path,
+            gpu=self._settings.post_process_gpu,
             parent=self,
         )
+        dialog.processing_started.connect(coord.stop_live_video)
         dialog.start()
         dialog.exec()
+
+    def _show_post_process_blocked(self, problem: str) -> None:
+        """Tell the operator why Post-process & Exit did nothing.
+
+        Recording has not been touched, so they can carry on and fix the
+        setting (or exit the usual way) afterwards.
+        """
+        self._status_bar.show_message("Post-process & Exit unavailable.", 6000)
+        QMessageBox.warning(
+            self,
+            "Post-process & Exit",
+            "Post-processing can't run, so nothing was stopped. "
+            "Recording and the app are unchanged.\n\n" + problem,
+        )
 
     def _on_pause_button_pressed(self) -> None:
         """Phase 14.C: Play/Pause toggle handler.

@@ -12,6 +12,9 @@ Signal contract:
 - `progress(processed: int, total: int, current: str)` — fires once
   per plan item *after* the encode attempt. `current` is
   `"<game_subdir>/<feed_id>"`. Routed onto the dialog's progress bar.
+- `status(text: str)` — fires as each item starts encoding (and while the
+  GPU test encode runs). Two lines: what is encoding, then which encode path
+  is in use. Routed onto the dialog's status label.
 - `finished(success: bool, error_message: str | None,
    succeeded: int, failed: int, skipped: int)` — fires exactly once
   at the end of the run. The dialog uses `success` to choose between
@@ -35,6 +38,7 @@ class PostProcessWorker(QThread):
     """Background runner for `post_session_processor.run_post_process`."""
 
     progress = Signal(int, int, str)
+    status = Signal(str)
     # 5-arg signal: success, error_message, succeeded, failed, skipped.
     # `object` for the optional str so None passes through cleanly
     # (PySide6's `str` signal type rejects None).
@@ -47,6 +51,7 @@ class PostProcessWorker(QThread):
         metadata_db_path: Path | None = None,
         ffmpeg_path: Path | None = None,
         force: bool = False,
+        gpu: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -54,6 +59,7 @@ class PostProcessWorker(QThread):
         self._metadata_db_path = metadata_db_path
         self._ffmpeg_path = ffmpeg_path
         self._force = force
+        self._gpu = gpu
 
     def run(self) -> None:  # noqa: D401 — QThread API
         """QThread.run() override — the body executes on the worker thread."""
@@ -62,7 +68,9 @@ class PostProcessWorker(QThread):
             metadata_db_path=self._metadata_db_path,
             ffmpeg_path=self._ffmpeg_path,
             force=self._force,
+            gpu=self._gpu,
             progress_callback=self._emit_progress,
+            status_callback=self.status.emit,
         )
         self.finished_run.emit(
             result.success,

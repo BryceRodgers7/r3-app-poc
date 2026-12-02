@@ -129,6 +129,8 @@ class VideoWidget(QWidget):
         # costs a re-scale, never a wrongly sized picture.
         self._fit_box: tuple[int, int] | None = None
         self._showing_video_surface = False
+        # Set by `blank()`; the tile shows nothing from then on.
+        self._blanked = False
         # `qimage` (legacy / python_push sources) renders frames into the
         # QLabel via QImage. `native` (3.A.3+ native sources) lets a
         # GStreamer video sink render directly into `_live_surface`.
@@ -389,8 +391,26 @@ class VideoWidget(QWidget):
                 panned(self._shown_view(), delta.x(), delta.y(), self._tile())
             )
 
+    def blank(self) -> None:
+        """Show nothing, for good: no picture and no placeholder text.
+
+        Used when the feeds are being stopped for post-processing. It sticks
+        because frames and state updates already queued from other threads
+        still arrive afterwards. Hiding the native surface also hides
+        whatever the video sink last drew into it.
+        """
+        self._blanked = True
+        self._showing_video_surface = False
+        self._current_bgr = None
+        self._current_image = None
+        self._frame_label.setPixmap(QPixmap())
+        self._frame_label.setText("")
+        self._surface_stack.setCurrentWidget(self._frame_label)
+
     def set_placeholder_text(self, text: str) -> None:
         """Update the placeholder message shown when no embedded video is active."""
+        if self._blanked:
+            return
         self._frame_label.setPixmap(QPixmap())
         self._frame_label.setText(text)
 
@@ -427,6 +447,8 @@ class VideoWidget(QWidget):
         When `enabled` is False, always show the QLabel placeholder
         (e.g. SOURCE_LOST).
         """
+        if self._blanked:
+            return
         self._showing_video_surface = enabled
         if not enabled:
             self._surface_stack.setCurrentWidget(self._frame_label)
@@ -446,6 +468,8 @@ class VideoWidget(QWidget):
         `restore_live_surface()` flips back when the operator returns
         to LIVE.
         """
+        if self._blanked:
+            return
         if self._render_mode == "native" and self._showing_video_surface:
             self._surface_stack.setCurrentWidget(self._frame_label)
         # Replay runs this once per feed per frame on the UI thread, so it

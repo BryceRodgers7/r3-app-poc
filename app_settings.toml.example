@@ -159,6 +159,32 @@ disk_budget_mb_s = 200.0
 # ]
 # outcomes = ["Confirmed", "Reversed", "Inconclusive"]
 
+# "Post-process & Exit" — how the recorded MKV segments become MP4s. The
+# same encoder also runs on its own: `python -m app.tools.mp4_encode <session>`.
+#   gpu (default true) — decode on the Intel iGPU and encode on the NVIDIA
+#     GPU. A short test encode runs first; if a GPU path does not work, or
+#     fails on a file, that file falls back to the CPU (x264). Set false to
+#     encode on the CPU only. Must be true or false, without quotes.
+#   ffmpeg_path (default: search) — full path to ffmpeg.exe, only needed when
+#     it is neither on PATH nor in C:/msys64/ucrt64/bin. ffprobe is expected
+#     in the same folder. If ffmpeg cannot be found, the app says so *before*
+#     it stops the recording.
+# [post_process]
+# gpu = true
+# ffmpeg_path = "C:/msys64/ucrt64/bin/ffmpeg.exe"
+
+# Network diagnostics for NDI outages (on by default, passive, a few short
+# `netstat` calls and one `ping` per camera every `network_interval_seconds`).
+# Writes `net ...` lines to app.log: NIC rate/errors, TCP retransmits, per-
+# camera ping, NDI sender visibility and link speed; and one
+# `feed_lost diagnostics` line when a feed is declared lost. How to read them:
+# docs/NETWORK_DIAGNOSTICS.md.
+#   network (default true) — false turns it all off.
+#   network_interval_seconds (default 2.0, minimum 0.5)
+# [diagnostics]
+# network = true
+# network_interval_seconds = 2.0
+
 # Production deployments use NDI (`kind = "ndi"`). The `synthetic` kind is the
 # dev-time fallback for machines without NDI hardware. USB / OpenCV camera
 # ingest was removed in Phase 2.5 — `kind = "auto"` is now an error.

@@ -55,6 +55,11 @@ class MultiFeedOutputRenderer(QObject):
         if renderer is not None:
             renderer.show_placeholder_message(message)
 
+    def blank(self) -> None:
+        """Blank every bound tile for good (see `VideoWidget.blank`)."""
+        for renderer in self._per_feed.values():
+            renderer.blank()
+
     def detach_all(self) -> None:
         """Disconnect all per-feed renderers."""
         for renderer in self._per_feed.values():
@@ -94,6 +99,12 @@ class OutputRenderer(QObject):
         widget = self._video_widget
         prepare = getattr(widget, "prepare_for_display", None)
         return frame if prepare is None else prepare(frame)
+
+    def blank(self) -> None:
+        """Blank the bound widget, if any. UI thread only."""
+        blank = getattr(self._video_widget, "blank", None)
+        if blank is not None:
+            blank()
 
     def detach_widget(self) -> None:
         """Release the current widget binding, if any."""

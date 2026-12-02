@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -157,6 +159,25 @@ class AcquireLockTests(unittest.TestCase):
                 raise RuntimeError("simulated failure")
         self.assertFalse(self.lock_path.exists())
 
+    def test_lock_left_by_a_dead_run_is_reclaimed(self) -> None:
+        # A crashed in-app run leaves .processing.lock behind. The CLI
+        # re-run the dialog tells the operator to do must not be blocked.
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        self.lock_path.write_text(str(child.pid), encoding="utf-8")
+        with acquire_lock(self.session_dir):
+            self.assertEqual(int(self.lock_path.read_text()), os.getpid())
+        self.assertFalse(self.lock_path.exists())
+
+    def test_lock_is_shared_with_the_standalone_encoder(self) -> None:
+        from app.tools import mp4_encode
+
+        self.assertEqual(LOCK_FILENAME, mp4_encode.LOCK_FILENAME)
+        with mp4_encode.session_lock(self.session_dir):
+            with self.assertRaises(ValidationError):
+                with acquire_lock(self.session_dir):
+                    self.fail("the in-app processor must respect the encoder's lock")
+
 
 class BuildPlanTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -164,6 +185,12 @@ class BuildPlanTests(unittest.TestCase):
         self.tmp = Path(self._temp_dir.name)
         self.session_dir = self.tmp / "session_001"
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        self._write_manifest_with_match(
+            cameras=[
+                {"feed_id": "ndi_main", "short_name": "Main Cam", "viewport_order": 1},
+                {"feed_id": "ndi_angle", "short_name": "Angle", "viewport_order": 2},
+            ]
+        )
         self.db = MetadataDb(self.tmp / "metadata.db")
         self.db.create_session(
             session_id="session_001",
@@ -174,6 +201,18 @@ class BuildPlanTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self._temp_dir.cleanup()
+
+    def _write_manifest_with_match(self, *, cameras: list[dict]) -> None:
+        (self.session_dir / SESSION_MANIFEST_FILENAME).write_text(
+            json.dumps({
+                "session_id": "session_001",
+                "state": "finalized",
+                "created_at": "2026-04-28T00:00:00+00:00",
+                "match": {"date": "2026-04-28", "scheduled_start_time": "19:00"},
+                "cameras": cameras,
+            }),
+            encoding="utf-8",
+        )
 
     def _add(self, **kwargs) -> None:
         self.db.insert_segment(_segment(session_id="session_001", **kwargs))
@@ -219,9 +258,72 @@ class BuildPlanTests(unittest.TestCase):
         self.assertEqual(
             items[("game_002", "ndi_main")].total_duration_ns, 20_000_000_000
         )
-        # Output paths under <session>/processed/<game>/<feed>.mp4.
-        expected = self.session_dir / "processed" / "game_001" / "ndi_main.mp4"
-        self.assertEqual(items[("game_001", "ndi_main")].output_path, expected)
+        # Output paths are flat in <session>/processed/, named
+        # <date>_<time>_game<N>_<camera short name>.mp4 from session.json.
+        processed = self.session_dir / "processed"
+        self.assertEqual(
+            items[("game_001", "ndi_main")].output_path,
+            processed / "2026-04-28_1900_game1_Main_Cam.mp4",
+        )
+        self.assertEqual(
+            items[("game_001", "ndi_angle")].output_path,
+            processed / "2026-04-28_1900_game1_Angle.mp4",
+        )
+        self.assertEqual(
+            items[("game_002", "ndi_main")].output_path,
+            processed / "2026-04-28_1900_game2_Main_Cam.mp4",
+        )
+        # Every output sits directly in processed/ — no game folder.
+        self.assertTrue(
+            all(i.output_path.parent == processed for i in plan.long_form)
+        )
+
+    def test_camera_without_a_manifest_name_uses_its_feed_id(self) -> None:
+        self._write_manifest_with_match(cameras=[])
+        self._add(
+            feed_id="ndi_main",
+            fragment_index=0,
+            file_path=str(self.session_dir / "recording" / "game_001" / "ndi_main" / "segment_00000.mkv"),
+        )
+        plan = build_plan(self.db, self.session_dir)
+        self.assertEqual(
+            plan.long_form[0].output_path.name, "2026-04-28_1900_game1_ndi_main.mp4"
+        )
+
+    def test_cameras_sharing_a_short_name_get_distinct_files(self) -> None:
+        self._write_manifest_with_match(
+            cameras=[
+                {"feed_id": "ndi_main", "short_name": "Cam"},
+                {"feed_id": "ndi_angle", "short_name": "Cam"},
+            ]
+        )
+        recording = self.session_dir / "recording"
+        for feed in ("ndi_main", "ndi_angle"):
+            self._add(
+                feed_id=feed,
+                fragment_index=0,
+                file_path=str(recording / "game_001" / feed / "segment_00000.mkv"),
+            )
+        plan = build_plan(self.db, self.session_dir)
+        names = [i.output_path.name for i in plan.long_form]
+        self.assertEqual(len(set(names)), 2)
+
+    def test_plan_names_match_the_standalone_encoder(self) -> None:
+        # The in-app plan and `mp4_encode.plan_jobs` must name files alike,
+        # or the two paths would not recognise each other's output.
+        from app.tools import mp4_encode
+
+        recording = self.session_dir / "recording"
+        for feed in ("ndi_main", "ndi_angle"):
+            for game in ("game_001", "game_002"):
+                path = recording / game / feed / "segment_00000.mkv"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
+                self._add(feed_id=feed, fragment_index=0, file_path=str(path))
+        plan_names = sorted(i.output_path.name for i in build_plan(self.db, self.session_dir).long_form)
+        manifest = mp4_encode.read_manifest(self.session_dir)
+        job_names = sorted(j.out.name for j in mp4_encode.plan_jobs(self.session_dir, manifest))
+        self.assertEqual(plan_names, job_names)
 
     def test_skips_writing_segments(self) -> None:
         recording = self.session_dir / "recording"
