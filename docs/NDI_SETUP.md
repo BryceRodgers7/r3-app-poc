@@ -192,6 +192,40 @@ Expected log signals of a healthy NDI start:
   startup once the pipeline reaches PLAYING.
 - Live frames in the operator video area a second or two later.
 
+## Running the app without cameras (recorded MP4s as NDI sources)
+
+`tools/simulate_cameras.py` plays one MP4 per camera as NDI sources
+`<HOSTNAME> (Camera 1)`, `(Camera 2)`, …, with audio. They start together
+and loop together at the end of the shortest file.
+
+Terminal 1, from the repository (leave it running):
+
+```
+python tools/simulate_cameras.py                        # session_042's MP4s
+python tools/simulate_cameras.py --session session_039  # another session
+python tools/simulate_cameras.py a.mp4 b.mp4 c.mp4      # any H.264 + AAC MP4s
+```
+
+Terminal 2, from the test folder it prints (not from the repository):
+
+```
+cd C:/SportsReplaySim
+python <path to the repository>/main.py
+```
+
+The test folder holds an `app_settings.toml` copied from yours, with the
+feeds replaced and `base_data_dir` set to `C:/SportsReplaySim/data`, so test
+recordings, the database and logs stay out of the real data folder. The tool
+rewrites that file on every run. `--sim-dir` picks another folder.
+
+- A session's MP4s come from `python tools/make_mp4.py <session>`.
+- At the loop restart the picture jumps from the end of the footage back to
+  its start, and a rewind across that point shows both.
+- Recording in the test folder uses disk like a real game (about 4 GB in 3
+  minutes with three 1080p30 feeds). Delete `data` when you are done with it.
+- It does not reproduce real-camera behaviour such as network loss or
+  uneven timestamps.
+
 ## Quick troubleshooting matrix
 
 | Symptom | Likely cause | Fix |
