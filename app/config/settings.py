@@ -406,6 +406,10 @@ class AppSettings:
     # the previous RGB path, which stays available as a fallback. The
     # synthetic test source is unaffected.
     media_working_pixel_format: str = "NV12"
+    # `[media] ndi_cuda_decode`: let the NDI library decode the cameras with
+    # CUDA (NVIDIA). Off by default, because that path cannot keep up with six
+    # 1080p30 cameras; see `app/media/ndi_decode.py`.
+    media_ndi_cuda_decode: bool = False
     # Phase 11.C: per-branch queue policy. Defaults match what was
     # hardcoded in `pipeline_manager.py` since Phase 3.B. Preview is
     # leaky-downstream (slow preview drops the oldest); recording is
@@ -608,6 +612,13 @@ class AppSettings:
             )
             _validate_hwaccel(raw_hwaccel, where="[media]")
             settings.media_hardware_acceleration = raw_hwaccel
+        if "ndi_cuda_decode" in media_config:
+            raw_cuda = media_config["ndi_cuda_decode"]
+            if not isinstance(raw_cuda, bool):
+                raise RuntimeError(
+                    f"[media]: ndi_cuda_decode={raw_cuda!r} must be true or false."
+                )
+            settings.media_ndi_cuda_decode = raw_cuda
         if "working_pixel_format" in media_config:
             settings.media_working_pixel_format = (
                 str(media_config["working_pixel_format"]).strip().upper() or "NV12"

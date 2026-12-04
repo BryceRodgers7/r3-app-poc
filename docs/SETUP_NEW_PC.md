@@ -141,6 +141,10 @@ Edit it:
 - `[media] hardware_acceleration = "auto"` is fine. It records with software
   `jpegenc`. The Intel hardware JPEG encoder is opt-in (`"intel"`); see §8
   before using it.
+- `[media] ndi_cuda_decode = false` is the default: the NDI library decodes with
+  the Windows video decoder rather than NVIDIA CUDA, which could not keep up with
+  six 1080p30 cameras on the dev PC (`NDI_OPEN_BUGS.md` section 8). Don't set
+  `CUDA_VISIBLE_DEVICES` yourself; the app manages it.
 - `[media] working_pixel_format = "NV12"` is the default; use `"BGR"` only if
   NV12 misbehaves on some GPU or driver.
 

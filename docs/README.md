@@ -34,8 +34,9 @@ implementation actually does, and where the two differ.
 Start with [`NDI_OPEN_BUGS.md`](NDI_OPEN_BUGS.md): a feed freezing at
 Begin Game (cause found, fix on a branch awaiting real-app verification),
 its footage going unindexed, choppy replay, exit hanging inside the NDI
-library (fixed), a startup crash in the Intel plugin (fixed), how to reproduce
-them, and the test traps that fake failures.
+library (fixed), a startup crash in the Intel plugin (fixed), six 1080p cameras
+slowing down and freezing (fixed), how to reproduce them, and the test traps
+that fake failures.
 
 A feed that stalls mid-game, and you need to know whether the **network**
 or the **app** stopped? [`NETWORK_DIAGNOSTICS.md`](NETWORK_DIAGNOSTICS.md)

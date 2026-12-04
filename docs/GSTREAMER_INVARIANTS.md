@@ -406,6 +406,30 @@ shows one file without the fix and several with it).
 
 ---
 
+## 14. The audio record queue must outwait late video
+
+**Rule.** `audio_record_mux_queue` holds 10 s of audio
+(`AUDIO_RECORD_QUEUE_SECONDS`) with its buffer and byte limits off. It must
+always hold more than a camera's video can arrive late by.
+
+**Why.** `ndisrcdemux` pushes a camera's audio and video from one thread, and
+`splitmuxsink` takes audio only as far as the video it has. With the default
+1 s queue, late video let the queue fill, the thread blocked pushing audio,
+and the video the muxer was waiting for could then never be pushed. Preview and
+recording stopped dead, with the video record queue empty and this one full,
+until the health check rebuilt the feed about 8 s later. Seen with six 1080p
+cameras while NDI decoding was overloaded: 18 rebuilds in 90 s, against none in
+150 s under the same overload with the 10 s queue.
+
+**Not the whole of it.** The one shared thread can still be blocked another way,
+by a serialized query into the record queue (`NDI_OPEN_BUGS.md` section 1.5).
+Giving each demuxed stream its own thread is what would close that.
+
+**Code:** `pipeline_manager.py:_add_audio_record_branch_to_splitmuxsink`.
+Tests: `tests/test_audio_dynamic_wiring.py::AudioRecordQueueSizeTests`.
+
+---
+
 ## When to add a new invariant here
 
 If you introduce a GStreamer rule whose violation causes a non-obvious

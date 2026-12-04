@@ -41,6 +41,15 @@ audio_bitrate = 128000
 # event so the diagnostics widget shows what actually got picked.
 hardware_acceleration = "auto"
 
+# Which decoder the NDI library uses for the cameras' video.
+#   false (default) — the Windows video decoder. The app hides CUDA from its own
+#           process (CUDA_VISIBLE_DEVICES=-1); MP4 export still gets the NVIDIA
+#           encoder.
+#   true  — NVIDIA CUDA. On the dev PC it tops out near 157 frames/s of 1080p,
+#           enough for five 1080p30 cameras but not six
+#           (docs/NDI_OPEN_BUGS.md section 8).
+ndi_cuda_decode = false
+
 # Pixel format the NDI ingest chain gives the preview windows and the
 # recorder.
 #   "NV12" — NDI's own YUV layout (default). No RGB conversion anywhere, so

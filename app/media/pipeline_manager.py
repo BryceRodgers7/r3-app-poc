@@ -61,6 +61,10 @@ from app.storage.segment_index import SegmentIndex
 
 LOGGER = logging.getLogger(__name__)
 
+# How much audio may wait in front of `splitmuxsink` for its video. See
+# `_add_audio_record_branch_to_splitmuxsink`.
+AUDIO_RECORD_QUEUE_SECONDS = 10
+
 
 def _is_enospc_error(error: Any, debug: str, Gst: Any) -> bool:
     """Recognise ENOSPC on the GStreamer bus (Phase 10.C).
@@ -2980,6 +2984,15 @@ class PipelineManager:
 
         valve.set_property("drop", True)
         encoder.set_property("bitrate", self._audio_bitrate)
+        # One `ndisrc` thread delivers a camera's audio and video, and
+        # `splitmuxsink` holds audio until the video for that time arrives.
+        # If this queue fills while video is late, that thread blocks here and
+        # the video never comes: a deadlock only a rebuild breaks. So it must
+        # hold more audio than video can be late by; the default 1 s did not
+        # (docs/GSTREAMER_INVARIANTS.md section 14).
+        queue.set_property("max-size-buffers", 0)
+        queue.set_property("max-size-bytes", 0)
+        queue.set_property("max-size-time", AUDIO_RECORD_QUEUE_SECONDS * Gst.SECOND)
 
         for element in (queue, valve, convert, resample, encoder):
             self._pipeline.add(element)

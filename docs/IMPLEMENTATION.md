@@ -472,6 +472,17 @@ MJPEG, only with `"intel"`). QuickSync is opt-in because loading GStreamer's
 at pipeline-build time and surfaced on `FeedMetricsSnapshot
 .recording_encoder` for the diagnostics widget.
 
+**NDI decoder.** The NDI library decodes the cameras' video itself. By
+default (`[media] ndi_cuda_decode = false`) `configure_ndi_decoder`
+(`app/media/ndi_decode.py`, called from `build_application` before any NDI
+element exists) sets `CUDA_VISIBLE_DEVICES=-1` for the app's process, which
+moves it from NVIDIA CUDA to the Windows decoder: the CUDA path cannot keep up
+with six 1080p30 cameras (`NDI_OPEN_BUGS.md` section 8). The setting applies to
+the whole process and is inherited by children, so `mp4_encode._run` removes it
+for `ffmpeg`, which needs CUDA for NVENC. Anything else that starts a GPU child
+process must do the same. A `CUDA_VISIBLE_DEVICES` set before launch is left
+alone, in the app and in its children.
+
 **Working pixel format (NDI).** The native ingest chain keeps video in
 **NV12**, NDI's own YUV 4:2:x layout, instead of expanding it to BGR
 (`[media] working_pixel_format`, default `"NV12"`; `"BGR"` restores the
@@ -742,6 +753,11 @@ The audio chain is built in two parts:
   `audio_record_*` element names. See
   [GSTREAMER_INVARIANTS.md §9](GSTREAMER_INVARIANTS.md) for what
   silently breaks when the names collide.
+
+`audio_record_mux_queue` holds 10 s (`AUDIO_RECORD_QUEUE_SECONDS`), with no
+buffer or byte limit, so late video cannot make audio block the thread that
+delivers both
+([GSTREAMER_INVARIANTS.md §14](GSTREAMER_INVARIANTS.md)).
 
 The audio-presence probe sits on the tee's **sink pad** so it sees
 buffers regardless of whether the audio_record branch is wired yet. The

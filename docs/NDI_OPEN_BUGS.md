@@ -18,9 +18,10 @@ first round used one camera; the second used two, at 1280x720@60.
 > measured offline, not yet by eye in the real app. Bug 2 (exit hang) is
 > unchanged.
 
-> **Update (2026-12-03):** bug 2 (exit hang) and the usual startup crash
-> (section 6) are fixed. A second, rare startup crash is open (section 6.1). Two
-> other reports are closed as not bugs (section 7).
+> **Update (2026-12-03):** bug 2 (exit hang), the usual startup crash
+> (section 6) and the six-camera slowdown and freezing (section 8) are fixed. A
+> second, rare startup crash is open (section 6.1). Two other reports are closed
+> as not bugs (section 7).
 
 Four-feed numbers in the older notes come from one camera configured as four
 `[[feeds]]`. "Original code" means commit `0a894f1`, before any of the UI work.
@@ -176,6 +177,10 @@ around `launch_once.py` + `check_rows.py`:
   Challenge pass was done on the branch.
 
 ### 1.5 What is left: the freeze is rarer, not gone
+
+> **2026-12-03:** the same shared thread also deadlocked in mid-recording, there
+> on a full audio record queue; that form is fixed (section 8). The query form
+> described here is unchanged.
 
 The one branch stall has the identical stack signature (the `ndisrc` thread in a
 queue query wait, the record thread inside `splitmuxsink`'s input, output threads
@@ -424,10 +429,14 @@ connecting, in a run with `jpegenc` and `CUDA_VISIBLE_DEVICES=-1`. Quick Sync wa
 not loaded: the Windows crash report lists neither `libgstqsv.dll` nor
 `libmfx64-gen.dll`. That setting makes NDI decode through Media Foundation and
 Intel's DXVA driver (`msmpeg2vdec.dll`, `igd11dxva64.dll` were loaded), the same
-driver family as above, but the cause is **not established**. About 1 in 100
-launches with the setting; none in about 100 without it. 70 launches under the
-debugger did not catch it. A native dump needs Windows Error Reporting
+driver family as above, but the cause is **not established**. Seen once in about
+140 launches with the setting; none in about 100 without it. 70 launches under
+the debugger did not catch it. A native dump needs Windows Error Reporting
 `LocalDumps` (admin) set for `python3.14.exe`.
+
+**That setting is now the default** (section 8), so any launch is exposed.
+Relaunching works. If it turns out to be frequent, `[media] ndi_cuda_decode =
+true` goes back to the CUDA path, at the cost of six-camera 1080p.
 
 ---
 
@@ -439,3 +448,45 @@ from older notes.
 - `POVZoom-55014` sometimes delivering no video on connect (`ndisrcdemux`:
   `Could not demultiplex stream`).
 - Feeds stalling mid-game in the sessions recorded 2026-11-26 to 2026-11-30.
+
+---
+
+## 8. Six 1080p cameras: slow, then freezing (**fixed 2026-12-03**)
+
+### What happened
+
+Six NDI HX cameras at 1080p30 ran at about 26 fps each even before recording.
+Once recording, feeds froze and were rebuilt over and over. Six at 720p were
+fine. The network, CPU and disk were not the limit.
+
+### Two causes
+
+- **A decode ceiling.** With an NVIDIA card the NDI library (6.4.0.2) decodes
+  through CUDA, and on the dev PC (RTX A1000) tops out near **157 frames/s of
+  1080p per process**. Receiving only, with no app: four or five cameras held
+  30 fps, six ran at 23-28, and the same six split between two processes all
+  held 30.
+- **A deadlock** that the lateness then triggered: the 1 s audio record queue
+  filled and blocked the thread that delivers both audio and video
+  (`GSTREAMER_INVARIANTS.md` section 14). Same family as bug 1.
+
+### Fix
+
+- `[media] ndi_cuda_decode = false`, the default, hides CUDA from the app's
+  process so the NDI library uses the Windows decoder (Media Foundation / DXVA).
+  `ffmpeg` still gets CUDA for NVENC. `IMPLEMENTATION.md` section 5.1.
+- The audio record queue holds 10 s.
+
+### Measured (six 1080p30 cameras)
+
+| Run | Received | Feed losses | Quarantined segments |
+|---|---|---|---|
+| Before, 90 s recording | 105 of 180 fps | 18 | 21 |
+| Both fixes, 5.5 min recording with three replays | 180 fps | 0 | 0 |
+| Queue fix only (`ndi_cuda_decode = true`), 150 s | about 152 fps | 0 | 0 |
+
+Under the overload of the last row the files are padded to 30 fps with duplicate
+frames, so both parts matter. Post-process & Exit, run from the app with CUDA
+hidden, encoded all six cameras with `qsv+nvenc`.
+
+Not tested: a PC whose only GPU is NVIDIA, and games longer than a few minutes.
