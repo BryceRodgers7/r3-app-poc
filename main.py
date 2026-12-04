@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import sys
+from typing import NoReturn
 
 from PySide6.QtWidgets import QApplication
 
@@ -14,6 +15,7 @@ from app.core.application_coordinator import (
     build_default_application_coordinator,
 )
 from app.core.feed_registry import FeedRegistry
+from app.core.process_exit import exit_without_dll_unload
 from app.media.output_renderer import MultiFeedOutputRenderer
 from app.media.pipeline_manager import purge_unrouted_segments
 from app.storage.file_manager import FileManager
@@ -267,5 +269,28 @@ def main() -> int:
     return app.exec()
 
 
+def run() -> NoReturn:
+    """`python main.py`: run the app, then end the process without DLL unload.
+
+    A normal exit can hang for good inside the NDI library (see
+    `app/core/process_exit.py`), so every way out goes through the same
+    call, an unhandled error included.
+    """
+    try:
+        exit_code = main()
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code, int):
+            exit_code = exc.code or 0
+        else:
+            print(exc.code, file=sys.stderr)
+            exit_code = 1
+    except BaseException:
+        logging.getLogger(__name__).critical("unhandled error; exiting", exc_info=True)
+        exit_code = 1
+    # After a normal run `coordinator.shutdown` has already happened (via
+    # `aboutToQuit`), so nothing of the app's own is left to unwind.
+    exit_without_dll_unload(exit_code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run()
