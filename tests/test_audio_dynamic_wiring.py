@@ -15,6 +15,7 @@ manually against an NDI source.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -40,6 +41,41 @@ def _build_pm(
     # retrying audio chain build after a prior failure.
     pm._audio_record_permanently_disabled = audio_record_permanently_disabled
     return pm
+
+
+class AudioRecordQueueSizeTests(unittest.TestCase):
+    """The queue in front of `splitmuxsink`'s audio pad must outwait late video.
+
+    One thread delivers audio and video; when this queue filled (the 1 s
+    default) it blocked the thread the muxer was waiting on, and the feed
+    froze (GSTREAMER_INVARIANTS.md section 14).
+    """
+
+    def test_holds_ten_seconds_with_no_other_limit(self) -> None:
+        second = 1_000_000_000
+        pm = _build_pm()
+        pm._Gst = SimpleNamespace(
+            SECOND=second,
+            PadProbeType=SimpleNamespace(BUFFER=1),
+            PadLinkReturn=SimpleNamespace(OK="ok"),
+        )
+        pm._pipeline = mock.MagicMock()
+        pm._audio_bitrate = 128_000
+        pm._audio_branch_valves = {}
+        made: dict[str, mock.MagicMock] = {}
+        pm._make_element = lambda factory, name: made.setdefault(factory, mock.MagicMock())
+        tee_pad = mock.MagicMock()
+        tee_pad.link.return_value = "ok"
+        pm._request_audio_tee_pad = lambda: tee_pad
+        pm._link_audio_encoder_to_splitmuxsink_locked = lambda _sink: None
+
+        pm._add_audio_record_branch_to_splitmuxsink()
+
+        limits = {c.args[0]: c.args[1] for c in made["queue"].set_property.call_args_list}
+        self.assertEqual(
+            limits,
+            {"max-size-time": 10 * second, "max-size-buffers": 0, "max-size-bytes": 0},
+        )
 
 
 class EnsureAudioRecordBranchBuiltTests(unittest.TestCase):
