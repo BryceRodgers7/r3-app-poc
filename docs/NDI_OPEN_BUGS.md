@@ -18,6 +18,10 @@ first round used one camera; the second used two, at 1280x720@60.
 > measured offline, not yet by eye in the real app. Bug 2 (exit hang) is
 > unchanged.
 
+> **Update (2026-12-03):** bug 2 (exit hang) and the usual startup crash
+> (section 6) are fixed. A second, rare startup crash is open (section 6.1). Two
+> other reports are closed as not bugs (section 7).
+
 Four-feed numbers in the older notes come from one camera configured as four
 `[[feeds]]`. "Original code" means commit `0a894f1`, before any of the UI work.
 
@@ -193,7 +197,20 @@ latency. Verify with the same A/B.
 
 ---
 
-## 2. Process can hang forever at exit
+## 2. Process can hang forever at exit (**fixed 2026-12-03**)
+
+**Fix.** `python main.py` now ends with `TerminateProcess`, once the app's own
+shutdown (`coordinator.shutdown`) and its non-daemon threads are done and logging
+is flushed (`app/core/process_exit.py`, `main.run`). Every way out goes through
+it, an unhandled error included. `atexit` handlers do not run.
+
+Measured on six cameras with `qsvjpegenc`, closing the windows while recording:
+the old exit hung 3 of 4 times, the new one 0 of 6. With the default encoder the
+new exit hung 0 of 24 times (idle and recording). Scripts that build the app
+themselves (`build_application`) must still terminate themselves, as the harness
+drivers do.
+
+The original report follows.
 
 The window closes, `exit 0` is logged, and the process never ends. 2 of 12 NDI
 runs. None in 3 exits on the original code, which is too few to clear it.
@@ -236,6 +253,7 @@ produce these.
 
 | Item | Detail |
 |---|---|
+| Closing the windows while recording loses the segment in progress (**open**, found 2026-12-03) | Most feeds' last file is 0 bytes although the database has a row for it, so up to one segment (4 s) per camera is lost. Pressing End Game first finalizes normally. Seen with both the old and new exit path, and with `qsvjpegenc` and `jpegenc`. Not investigated |
 | Choppy 1x replay (**fixed on the branch**, section 3.1) | Two feeds replayed at about 8 frames/s |
 | Black tiles entering replay | At four feeds, tiles sit black for up to about 270 ms when a challenge opens, then fill one at a time. `set_video_surface_visible(live=False)` flips to the QLabel layer before the first decoded frame arrives. Worse on the original code |
 | One-frame layout glitch on hide/show | A tile being shown can render tiny in its corner for one frame while neighbours are mid-layout. Rare: about 1 in 24 transitions on both versions. Native windows move before Qt finishes the layout pass |
@@ -247,7 +265,7 @@ produce these.
 | False error at startup | `recording_branch_saturated` (ERROR) can fire while feeds connect, before any recording. The queue drains in about 3 s and nothing is lost. May no longer happen now the record valve is closed at startup |
 | `audio_missing` warning timing | The check now runs from the ingest probe, since the record branch's probe no longer sees buffers before Start |
 | Pre-existing test failures | `test_returns_only_dirty_sessions`, `test_disk_log_emits_after_set_path`, and on Python 3.12 `test_sampler_totals_reach_snapshot`. The first two fail on the original code too. (`test_long_form_export` `MainCliEncodingTests` used to be listed here; those tests were rewritten for the `mp4_encode` engine and pass.) |
-| Intermittent test-process crash | `tests/test_native_yuv.py::test_splitmuxsink_rotates_with_the_fix_and_not_without` sometimes kills the whole Python process with Windows `0xc0000374` (heap corruption) inside GStreamer, about 1 run in 8 when the file is run alone. The runner prints no summary and exits 127 under Git Bash. Seen on Python 3.14 (MSYS2 UCRT64) and unrelated to the export code: it reproduces with that file alone. `python -X faulthandler -m unittest ...` shows the stack |
+| Intermittent test-process crash | The whole test process sometimes died with Windows `0xc0000374` (heap corruption), printing no summary and exiting 127 under Git Bash. One cause was the real `qsvjpegenc` tests in `tests/test_native_yuv.py`: it is the bug in section 6, and they now run only with `R3_TEST_QSV=1`. `python -X faulthandler -m unittest ...` shows the stack of any other crash |
 
 ### 3.1 Choppy 1x replay
 
@@ -345,3 +363,79 @@ Traps that cost real time:
 - **For "did I cause this?", run the original code.** `git archive <commit> app
   main.py tests | tar -x -C <dir>`, then point `R3_REPO` at it. Check the commit
   first: `HEAD` moves.
+
+---
+
+## 6. Crash at startup, heap corruption (**fixed 2026-12-03**)
+
+### What happened
+
+Some launches died with Windows `0xc0000374` (heap corruption, `ntdll.dll`) just
+after the first camera's video sinks were created. Relaunching usually worked.
+
+### Cause
+
+Loading GStreamer's Intel `qsv` plugin, which happens when the first
+`qsvjpegenc` element is created. It is not this app's code: two lines reproduce
+it, with no cameras, NDI or Qt.
+
+```bash
+python -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); Gst.ElementFactory.make('qsvjpegenc')"
+```
+
+Run it 20 times; on the dev PC between a fifth and a half of the runs died. The
+native stack goes from the plugin's registration through Intel's media runtime
+(`libmfx64-gen.dll`) and `d3d11.dll` into Intel's DXVA driver
+(`igd11dxva64.dll`, `igddxvacommon64.dll`), which frees a block that has been
+written past its end. Seen with Intel graphics driver 32.0.101.8132, Windows 11
+build 26300, GStreamer 1.28.9, Core Ultra 7 265. Creating a Direct3D 11 device,
+Qt, NDI or the video sinks first did not prevent it.
+
+The stacks came from a small debugger run with the Windows debug heap, which
+reports the damaged block (`Heap block ... modified ... past requested size`)
+even on runs that would otherwise survive it.
+
+### Fix
+
+The app no longer loads the plugin unless asked. `[media]
+hardware_acceleration = "auto"` (the default) records with software `jpegenc`;
+`"intel"` still selects `qsvjpegenc` (`app/media/encoder_factory.py`).
+
+| Real app startups under the debug heap | Heap faults |
+|---|---|
+| With `qsvjpegenc` | 8 of 14 |
+| With `jpegenc` | 0 of 24 |
+
+After the change, 80 further startups without a debugger had no crash.
+
+The cost is CPU, about one more core: recording six 1080p30 feeds took 2.9 cores
+against 2.0 with `qsvjpegenc` (Core Ultra 7 265), with no frames lost and replay
+running.
+
+**Before setting `"intel"`** on a PC, or after a graphics driver update, run the
+command above at least 20 times. Any crash means leave it on `"auto"`. MP4
+post-processing also uses Quick Sync, but in separate `ffmpeg` processes, so it
+cannot take the app down.
+
+### 6.1 A second, rare crash is still open
+
+The same `0xc0000374`, once, about 5 s after launch while the camera streams were
+connecting, in a run with `jpegenc` and `CUDA_VISIBLE_DEVICES=-1`. Quick Sync was
+not loaded: the Windows crash report lists neither `libgstqsv.dll` nor
+`libmfx64-gen.dll`. That setting makes NDI decode through Media Foundation and
+Intel's DXVA driver (`msmpeg2vdec.dll`, `igd11dxva64.dll` were loaded), the same
+driver family as above, but the cause is **not established**. About 1 in 100
+launches with the setting; none in about 100 without it. 70 launches under the
+debugger did not catch it. A native dump needs Windows Error Reporting
+`LocalDumps` (admin) set for `python3.14.exe`.
+
+---
+
+## 7. Closed, not bugs
+
+Closed on 2026-12-03 at the owner's decision. Recorded so they are not reopened
+from older notes.
+
+- `POVZoom-55014` sometimes delivering no video on connect (`ndisrcdemux`:
+  `Could not demultiplex stream`).
+- Feeds stalling mid-game in the sessions recorded 2026-11-26 to 2026-11-30.
