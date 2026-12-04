@@ -30,13 +30,15 @@ audio_bitrate = 128000
 
 [media]
 # Phase 11.A: encoder selection for the recording branch.
-#   "auto"   — probe and use the best hwaccel encoder available, fall back to software
+#   "auto"   — software encoding (see "intel")
 #   "none"   — pin to software encoding regardless of what's installed
-#   "intel"  — prefer Intel QuickSync (`qsvjpegenc` for MJPEG)
+#   "intel"  — use Intel QuickSync (`qsvjpegenc` for MJPEG). Opt-in: on some PCs
+#              loading it crashes the app at startup; test first as described in
+#              docs/NDI_OPEN_BUGS.md section 6
 #   "nvidia" — prefer NVIDIA NVENC (no MJPEG element on Windows; falls back to software)
 #   "amd"    — prefer AMD AMF (no MJPEG element on Windows; falls back to software)
-# Unrequested fallbacks emit a `hwaccel_fallback` INFO health event so
-# the diagnostics widget shows what actually got picked.
+# A hardware request that falls back emits a `hwaccel_fallback` INFO health
+# event so the diagnostics widget shows what actually got picked.
 hardware_acceleration = "auto"
 
 # Pixel format the NDI ingest chain gives the preview windows and the

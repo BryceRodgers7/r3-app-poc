@@ -4,7 +4,10 @@ The pipeline used to hardcode `jpegenc` on the splitmuxsink branch.
 
 - Phase 11.A introduced this factory and wired hardware-MJPEG selection
   (Intel QuickSync via `qsvjpegenc`) with a software fallback to
-  `jpegenc`.
+  `jpegenc`. Quick Sync is now opt-in (`hardware_acceleration = "intel"`):
+  merely loading GStreamer's `qsv` plugin corrupts the heap in Intel's
+  driver on some PCs and kills the app at startup
+  (`docs/NDI_OPEN_BUGS.md` section 6). `"auto"` records with `jpegenc`.
 - Phase 11.B adds ProRes (`avenc_prores_ks` → `avenc_prores`) and DNxHR
   (`avenc_dnxhd`). Both are software-only on Windows — there is no
   native ProRes hwaccel encoder anywhere, no DNxHR hwaccel encoder
@@ -106,7 +109,9 @@ class EncoderSelection:
 def _priority_for_codec(codec: str, hwaccel: str) -> tuple[str, ...]:
     """Element-probe priority for `(codec, hwaccel)`."""
     if codec == "mjpeg":
-        if hwaccel in ("auto", "intel"):
+        # Opt-in only: creating a `qsvjpegenc` loads the Intel plugin, which
+        # can crash the process (see the module docstring).
+        if hwaccel == "intel":
             return ("qsvjpegenc", SOFTWARE_MJPEG_ELEMENT)
         # NVENC has no MJPEG element on Windows builds; AMD likewise.
         return (SOFTWARE_MJPEG_ELEMENT,)
@@ -338,6 +343,11 @@ def _build_reason(
         return (
             f"{element_name} ({_hwaccel_label(requested_hwaccel)} hwaccel; "
             f"hardware_acceleration={requested_hwaccel})"
+        )
+    if codec == "mjpeg" and requested_hwaccel == "auto":
+        return (
+            f"{element_name} (software; hardware_acceleration=auto — "
+            f"set \"intel\" to opt in to Quick Sync)"
         )
     if is_fallback and len(priority) > 1:
         return (

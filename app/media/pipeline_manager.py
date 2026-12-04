@@ -1977,9 +1977,8 @@ class PipelineManager:
 
         # Surface the choice: INFO log + diagnostics field. `hwaccel_fallback`
         # health event fires only when an unrequested fallback happened
-        # (operator asked for hwaccel and got software). When the operator
-        # explicitly set `hardware_acceleration = "none"`, software is
-        # the requested behavior and no event fires.
+        # (operator asked for hwaccel and got software). "auto" and "none"
+        # mean software on purpose, so no event fires for them.
         LOGGER.info(
             "recording encoder feed=%s codec=%s element=%s reason=%s",
             feed_id_for_log,
@@ -1991,7 +1990,7 @@ class PipelineManager:
             self._feed_metrics.set_recording_encoder(encoder_selection.element_name)
         if (
             encoder_selection.is_software_fallback
-            and encoder_selection.requested_hwaccel != "none"
+            and encoder_selection.requested_hwaccel not in ("auto", "none")
             and not self._force_software_encoder
         ):
             record_health_event(
