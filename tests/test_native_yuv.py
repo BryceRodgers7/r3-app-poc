@@ -9,6 +9,7 @@ BT.709 -> BT.601 conversion JPEG needs happens once, at ingest.
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -44,6 +45,13 @@ def _has(*factories: str) -> bool:
     return _GST is not None and all(
         _GST.ElementFactory.find(name) is not None for name in factories
     )
+
+
+# Creating a `qsvjpegenc` loads the Intel plugin, which can kill the whole
+# test process with heap corruption (docs/NDI_OPEN_BUGS.md section 6), so the
+# tests that do it are opt-in.
+_QSV_TESTS_ENABLED = os.environ.get("R3_TEST_QSV") == "1"
+_QSV_SKIP_REASON = "set R3_TEST_QSV=1 to run the real Quick Sync tests"
 
 
 def _receiver(
@@ -135,6 +143,7 @@ class RecordEncodeCapsTests(unittest.TestCase):
             _encode_caps_string("mjpeg"), "video/x-raw,format=NV12,colorimetry=bt601"
         )
 
+    @unittest.skipUnless(_QSV_TESTS_ENABLED, _QSV_SKIP_REASON)
     @unittest.skipUnless(
         _has("qsvjpegenc", "capsfilter"), "qsvjpegenc plugin not installed"
     )
@@ -204,13 +213,13 @@ class EncoderKeyframeFlagTests(unittest.TestCase):
             getattr(PipelineManager.__new__(PipelineManager), "_record_encoder_needs_keyframe_flag", False)
         )
 
+    @unittest.skipUnless(_QSV_TESTS_ENABLED, _QSV_SKIP_REASON)
     @unittest.skipUnless(
         _has("qsvjpegenc", "splitmuxsink", "matroskamux", "videotestsrc"),
         "qsvjpegenc / splitmuxsink not available",
     )
     def test_splitmuxsink_rotates_with_the_fix_and_not_without(self) -> None:
         import glob
-        import os
         import tempfile
 
         Gst = _GST

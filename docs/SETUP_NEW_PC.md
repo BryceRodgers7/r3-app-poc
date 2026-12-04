@@ -17,8 +17,8 @@ Background: [UCRT64_DEVELOPMENT.md](UCRT64_DEVELOPMENT.md). NDI detail:
 ## 1. Prerequisites
 
 - Windows 10/11, 64-bit, with admin rights for the installs.
-- **Intel GPU (recommended)** for hardware JPEG recording (`qsvjpegenc`). With no
-  Intel GPU the app falls back to software `jpegenc` (higher CPU). See §8.
+- **Intel GPU (optional)** for hardware JPEG recording (`qsvjpegenc`), which is
+  opt-in. By default the app records with software `jpegenc` (higher CPU). See §8.
 - Git, plus network access to the repo.
 - A fast disk with plenty of free space for recordings (default folder
   `C:\SportsReplay`).
@@ -138,8 +138,9 @@ Edit it:
 - For a camera-less dev PC, uncomment the `synthetic` feed row and disable the
   NDI rows. Also set `[recording] audio_enabled = false`; the synthetic source
   has no audio.
-- `[media] hardware_acceleration = "auto"` is fine. It uses the Intel hardware
-  JPEG encoder if present and falls back to software otherwise.
+- `[media] hardware_acceleration = "auto"` is fine. It records with software
+  `jpegenc`. The Intel hardware JPEG encoder is opt-in (`"intel"`); see §8
+  before using it.
 - `[media] working_pixel_format = "NV12"` is the default; use `"BGR"` only if
   NV12 misbehaves on some GPU or driver.
 
@@ -180,13 +181,15 @@ line in the log once the pipeline reaches PLAYING.
   for NVMe, lower for spinning disk or network share). A startup check warns
   if estimated throughput exceeds it.
 - Put `base_data_dir` on the fast recording disk.
-- Install the **current Intel graphics driver** so QuickSync works, then confirm:
-  ```powershell
-  C:\msys64\ucrt64\bin\gst-inspect-1.0.exe qsvjpegenc
+- Recording uses software `jpegenc` by default. To try the Intel hardware encoder
+  (less CPU), install the **current Intel graphics driver**, then run this at
+  least 20 times in the UCRT64 shell:
+  ```bash
+  python -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init(None); Gst.ElementFactory.make('qsvjpegenc')"
   ```
-  If it is missing, the app still works on software `jpegenc` but uses more CPU.
-  Hardware JPEG has not yet been tried on the production PC; test with the real
-  feeds before relying on it.
+  If any run crashes, leave `hardware_acceleration` alone: the same crash would
+  take the app down at startup (`NDI_OPEN_BUGS.md` section 6). If none does, set
+  `hardware_acceleration = "intel"` and test with the real feeds.
 - Network: cameras and the PC on the same LAN/VLAN. Allow NDI discovery
   (mDNS/UDP 5353) and streams through Windows Firewall; set the network profile
   to Private.
@@ -217,6 +220,6 @@ event. Updating GStreamer can change behaviour; re-run the §7 checks after.
 | `GStreamer plugin 'ndisrc' is not installed.` | `gst-plugins-rs` missing | `pacman -S mingw-w64-ucrt-x86_64-gst-plugins-rs` |
 | `gst-inspect-1.0 ndisrc` says the NDI library is missing | NDI Tools not installed or env var not set | §4 |
 | UI stuck on "Waiting for the selected source" | `ndi_name` is not the full `HOST (Name)`, or firewall/LAN | NDI_SETUP.md |
-| High CPU, no `qsvjpegenc` | no Intel GPU/driver | install driver, or accept software `jpegenc` |
+| High CPU while recording | software `jpegenc` (the default) | expected; `qsvjpegenc` is opt-in, see §8 |
 | Preview window glitches (extra window, freezes) | `d3d11videosink` problem on this GPU | `force_python_push_preview = true` as a stopgap |
 | Synthetic feed records nothing / stalls | `audio_enabled = true` with no audio source | set `audio_enabled = false` |

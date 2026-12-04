@@ -53,19 +53,26 @@ def _select(
 class MjpegSelectionMatrixTests(unittest.TestCase):
     """Selection table for codec="mjpeg" — the only codec wired in 11.A."""
 
-    def test_auto_picks_qsvjpegenc_when_available(self) -> None:
+    def test_auto_records_in_software_even_when_qsv_is_available(self) -> None:
+        # Loading the Intel plugin can crash the app at startup, so "auto"
+        # must not reach for it (docs/NDI_OPEN_BUGS.md section 6).
         sel = _select(hwaccel="auto", available={"qsvjpegenc", "jpegenc"})
-        self.assertEqual(sel.element_name, "qsvjpegenc")
-        self.assertFalse(sel.is_software_fallback)
-        self.assertEqual(sel.requested_hwaccel, "auto")
-        self.assertIn("auto", sel.reason)
-
-    def test_auto_falls_back_to_jpegenc_when_qsv_missing(self) -> None:
-        sel = _select(hwaccel="auto", available={"jpegenc"})
         self.assertEqual(sel.element_name, SOFTWARE_MJPEG_ELEMENT)
         self.assertTrue(sel.is_software_fallback)
-        self.assertIn("qsvjpegenc not found", sel.reason)
+        self.assertEqual(sel.requested_hwaccel, "auto")
         self.assertIn("auto", sel.reason)
+        self.assertIn("intel", sel.reason)  # how to opt in
+
+    def test_only_intel_probes_for_qsvjpegenc(self) -> None:
+        for hwaccel in ("auto", "none", "nvidia", "amd"):
+            with self.subTest(hwaccel=hwaccel):
+                gst = _StubGst({"qsvjpegenc", "jpegenc"})
+                probed: list[str] = []
+                find = gst.ElementFactory.find
+                gst.ElementFactory.find = lambda name: probed.append(name) or find(name)
+                sel = select_encoder(hwaccel=hwaccel, codec="mjpeg", gst_module=gst)
+                self.assertEqual(sel.element_name, SOFTWARE_MJPEG_ELEMENT)
+                self.assertNotIn("qsvjpegenc", probed)
 
     def test_intel_picks_qsvjpegenc_when_available(self) -> None:
         sel = _select(hwaccel="intel", available={"qsvjpegenc", "jpegenc"})
@@ -260,7 +267,7 @@ class ReasonStringTests(unittest.TestCase):
         self.assertIn("Intel", sel.reason)
 
     def test_fallback_reason_names_the_missing_element(self) -> None:
-        sel = _select(hwaccel="auto", available={"jpegenc"})
+        sel = _select(hwaccel="intel", available={"jpegenc"})
         self.assertIn("qsvjpegenc", sel.reason)
 
     def test_prores_reason_calls_out_no_hwaccel_option(self) -> None:

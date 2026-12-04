@@ -464,10 +464,12 @@ audio_tee  ──┬──→  live audio (queue → valve → audioconvert → 
 
 `<encoder>` is selected by `app/media/encoder_factory.py` based on
 `[media] hardware_acceleration`. For the live recording matrix
-(MJPEG-in-MKV — see architecture §5.2), the candidates are
-`qsvjpegenc` (Intel QuickSync hardware MJPEG, when present) or
-`jpegenc` (software fallback). The chosen element name is logged at
-pipeline-build time and surfaced on `FeedMetricsSnapshot
+(MJPEG-in-MKV — see architecture §5.2), the candidates are `jpegenc`
+(software; what `"auto"` uses) and `qsvjpegenc` (Intel QuickSync hardware
+MJPEG, only with `"intel"`). QuickSync is opt-in because loading GStreamer's
+`qsv` plugin can crash the process (`NDI_OPEN_BUGS.md` section 6), so with
+`"auto"` the app never creates or loads it. The chosen element name is logged
+at pipeline-build time and surfaced on `FeedMetricsSnapshot
 .recording_encoder` for the diagnostics widget.
 
 **Working pixel format (NDI).** The native ingest chain keeps video in
