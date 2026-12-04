@@ -16,6 +16,7 @@ from app.core.application_coordinator import (
 )
 from app.core.feed_registry import FeedRegistry
 from app.core.process_exit import exit_without_dll_unload
+from app.media.ndi_decode import configure_ndi_decoder
 from app.media.output_renderer import MultiFeedOutputRenderer
 from app.media.pipeline_manager import purge_unrouted_segments
 from app.storage.file_manager import FileManager
@@ -59,6 +60,8 @@ def build_application(
     """
     settings = AppSettings.load()
     _configure_logging(settings)
+    # Before any NDI element exists: the NDI library picks its decoder then.
+    configure_ndi_decoder(use_cuda=settings.media_ndi_cuda_decode)
 
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName(settings.app_name)

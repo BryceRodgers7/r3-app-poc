@@ -230,6 +230,23 @@ def _process_flags(*, low_priority: bool) -> int:
     return flags
 
 
+CUDA_VISIBLE_ENV = "CUDA_VISIBLE_DEVICES"
+# The app sets CUDA_VISIBLE_DEVICES=-1 on its own process to keep the NDI
+# library off CUDA (app/media/ndi_decode.py), and sets this marker with it.
+# ffmpeg would inherit both and lose NVENC.
+APP_HID_CUDA_ENV = "R3_APP_HID_CUDA"
+
+
+def _child_environment() -> dict[str, str] | None:
+    """Environment for ffmpeg and ffprobe, or None to inherit ours unchanged."""
+    if APP_HID_CUDA_ENV not in os.environ:
+        return None
+    env = dict(os.environ)
+    del env[APP_HID_CUDA_ENV]
+    env.pop(CUDA_VISIBLE_ENV, None)
+    return env
+
+
 def _run(command: Sequence[str], *, low_priority: bool = False, timeout: float | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         list(command),
@@ -240,6 +257,7 @@ def _run(command: Sequence[str], *, low_priority: bool = False, timeout: float |
         timeout=timeout,
         creationflags=_process_flags(low_priority=low_priority),
         check=False,
+        env=_child_environment(),
     )
 
 
