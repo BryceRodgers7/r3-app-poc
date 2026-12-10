@@ -22,6 +22,8 @@ first round used one camera; the second used two, at 1280x720@60.
 > (section 6) and the six-camera slowdown and freezing (section 8) are fixed. A
 > second, rare startup crash is open (section 6.1). Two other reports are closed
 > as not bugs (section 7).
+> **Update (2026-12-10):** the dropped and repeated frames at 60 fps are fixed
+> (section 9), confirmed on all six cameras with cables (sessions 077, 078).
 
 Four-feed numbers in the older notes come from one camera configured as four
 `[[feeds]]`. "Original code" means commit `0a894f1`, before any of the UI work.
@@ -490,3 +492,269 @@ frames, so both parts matter. Post-process & Exit, run from the app with CUDA
 hidden, encoded all six cameras with `qsv+nvenc`.
 
 Not tested: a PC whose only GPU is NVIDIA, and games longer than a few minutes.
+
+---
+
+## 9. A few dropped and repeated frames every second at 60 fps (**fixed 2026-12-10, confirmed on six cameras**)
+
+### What happened
+
+Recordings of 60 fps cameras held 2-7% repeated frames, even with nothing else
+wrong, and as many real frames were missing: `videorate` was dropping some
+frames and repeating others to fill the gaps.
+
+### Cause
+
+Six cameras probed together for 90 s (1080p60):
+
+- Every camera's NDI **timestamp** moves in steps of about 10 ms. `ndisrc`'s
+  `receive-time-vs-timestamp` frame times keep that spacing (mostly 11 or 21 ms
+  instead of 16.7).
+- The NDI **timecode** is evenly spaced on the five POVZoom 4K cameras. Three
+  send time of day, two count from camera start-up.
+- The 47800 camera (a cheaper, different model) has a timecode that runs at a
+  tenth of real speed.
+- Frames also arrive in pairs about every 33 ms. That is not the cause: the
+  frame times come from the timestamp, not from arrival.
+
+Another `timestamp-mode` is not the answer: `timestamp` gave every frame a time
+of 0.
+
+### First fix: spacing by the timecode (2026-12-04, replaced)
+
+Each frame took its time from the camera's NDI timecode. Live it only halved
+the repeats: 2.2-3.2% in sessions 066, 072 and 075, against 5.0-5.9% in
+sessions 059 and 060. On the POVZoom cameras one frame in about 117 carries a
+timecode 9-17 ms late (steps of 16.7, then 25-33, then 0.1-8 ms). That switched
+the spacing off every 1-2 s, and it took a second to come back.
+
+### Fix: a frame clock (2026-12-10)
+
+`FrameClock` in `app/media/frame_spacing.py` (`IMPLEMENTATION.md` section 5.1):
+
+- Each frame takes the next slot of a clock that follows the receiver's times
+  slowly, so video stays with its audio and the other cameras.
+- Each time is put on a slot of the output rate, so `videorate` passes the
+  frames one for one.
+- Where the camera skipped frames, the clock skips slots, so the recording
+  repeats a frame right there. The timecode only says where those gaps are.
+- One odd frame changes nothing.
+
+Off switch: `[media] ndi_frame_spacing = false`. The first version's
+`ndi_timecode_spacing` is now refused, with a message naming the new key.
+
+The telemetry line gains `spaced_pct`, `spacer_stops` and `spacer_slips` per
+second. `[media] ndi_timing_capture_seconds` writes each frame's arrival,
+receiver time, timecode and new time to `<base_data_dir>/logs/ndi_timing/`. The
+design was built from those captures.
+
+### What the cameras do
+
+Captured from three POVZoom cameras (55011, 55013, 55066) at 1080p60,
+2026-12-09/10, four minutes each, with the cameras on Wi-Fi (see "Wi-Fi
+against cables" below):
+
+- Receiver times move in 10 ms steps, scatter about 5 ms around their trend,
+  and wander up to about 25 ms over 20 s. Once, on 55013, they all moved 14 ms
+  at once.
+- The cameras really do skip frames, 12-23 in four minutes each by their own
+  timecode, sometimes many at once: 42 frames (0.7 s) on 55011, 20 on 55066.
+  The receiver times then carry on exactly where the clock said. On the PC's
+  clock they send 59.91-59.94 fps on average: 60 fps less the skipped frames,
+  not a 59.94 fps camera (see "60 fps, not 59.94" below).
+- So on Wi-Fi a 60 fps recording of them needs 0.09-0.17% repeated frames.
+  That was the floor there; it was 0.39% and 0.23% in a run with those two
+  long gaps.
+- Frames arrive in bursts, with 80-190 ms gaps about once a second; the
+  receiver times do not follow those.
+- With cables (session 077 below) they skip far less: they send 59.99-60.00
+  fps, and a recording needs 0.01-0.05% repeats. 55013 was the exception in
+  sessions 077 and 078, at 59.93 fps either way (about one frame skipped every
+  15 s by its own timecode); in session 089 it sent 59.995 fps with no skips.
+
+### Measured
+
+Repeats were counted from the recorded MJPEG segments (consecutive packets with
+equal CRCs), in 240 s recordings of the three cameras above, which filmed a
+screen showing a 1/60 s timer.
+
+| | Repeated frames | Repeats the cameras' own skips need |
+|---|---|---|
+| No spacing (sessions 059, 060) | 5.0-5.9% | |
+| Timecode spacing (session 072) | 2.2-2.7% | |
+| Frame clock (final run, 2026-12-10) | 0.11%, 0.16%, 0.15% | 0.09%, 0.17%, 0.13% |
+
+In that final run no camera's clock let go, every second was 100% spaced,
+`videorate` dropped 2 frames per camera in four minutes, and 50 of the 51 gaps
+the cameras left (by their timecode) got their repeat right at the gap.
+
+The same captured times, run through the real `videorate`: 3.0-4.5 drops a
+second with the receiver's times, 0-3 in four minutes with the frame clock.
+
+On the filmed timer, where the camera skipped a frame the recording reads, for
+example, 41, 42, 42, 44 or 01, 03, 03, 04: the gap and the held frame sit side
+by side. Before `FrameClock` placed the repeat from the timecode, the same gap
+showed as a jump, then a separate repeat about 20 frames later.
+
+Video stays within about 15 ms of the receiver's times (1 s averages).
+
+### Session 076 (2026-12-10)
+
+The same three cameras at 1080p60, on Wi-Fi, with the PC on wired Ethernet
+(1 Gbps), recorded for 6 min 5 s. Repeats counted the same way:
+
+| | 55011 | 55013 | 55066 |
+|---|---|---|---|
+| Frames recorded | 21,921 | 21,886 | 21,904 |
+| Slots with no frame | 0 | 0 | 0 |
+| Repeated frames | 29 (0.13%) | 25 (0.11%) | 28 (0.13%) |
+| Repeats in the same second as a skipped slot | 25 | 21 | 25 |
+| Frames `videorate` dropped | 3 | 1 | 1 |
+
+- Every repeat is a single frame. The cameras sent about 59.93 fps on the PC's
+  clock, so the repeats sit at the floor measured above.
+- No clock let go, and every second was 100% spaced.
+- Each drop has a repeat 3-9 s away with no skipped slot near it (on 55011:
+  08:16:21 then 08:16:24, 08:17:09 then 08:17:12, 08:17:55 then 08:17:59), so
+  the picture runs one frame off for a few seconds. Probably the clock drifting
+  across a slot boundary of the output rate (`_on_grid`). Unverified: no timing
+  capture ran. That is no more than the final run's 2 per camera in four
+  minutes. 6 other repeats have neither a skipped slot nor a drop near them.
+- The Wi-Fi was better than in the final run (camera pings 6 ms against
+  13-16 ms, and fewer lost), with the same result. Frames arrived in bursts
+  with gaps up to 169 ms, and the recording queue never held more than 2
+  frames. The PC logged no discards or errors. 7 pings to the cameras were
+  lost, never two in a row, with no effect on the video.
+
+### Session 077: six cameras with cables (2026-12-10)
+
+All six cameras at 1080p60, each on a cable to the switch that the PC is also
+cabled to (55011, 55013 and 55066 also still had Wi-Fi on), recorded for 9 min (09:16:22-09:25:20), with
+`ndi_timing_capture_seconds = 900`. Every slot of every camera holds a frame,
+and no segment has a timestamp gap. From 09:21:58 to 09:24:40 three cameras
+fell seconds behind live (section 10). The table covers the 5.5 minutes before
+that:
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Frames sent a second, on the PC's clock | 59.993 | 59.929 | 60.000 | 59.995 | 60.002 | 59.994 |
+| Repeated frames | 0.025% | 0.12% | 0.036% | 0.020% | 0.020% | 0.025% |
+| Frames `videorate` dropped | 3 | 1 | 4 | 3 | 2 | 3 |
+
+Repeats were counted in the recorded segments, as above; frame rates come from
+the timing captures (300 s).
+
+- No clock let go, and every second was 100% spaced.
+- With cables, five of the six cameras skip almost no frames: one repeat every
+  45-85 s, against one every 12-15 s with the same cameras on Wi-Fi (session
+  076). Wi-Fi caused most of the floor measured above.
+- The 47800, whose timecode runs at a tenth of real speed, was spaced from the
+  receiver's times alone, with the same result as the others.
+- 55013 still needs about 0.12% repeats, as on Wi-Fi. Its timecode, over
+  290 s, has 189 steps of two frames; 170 of them are followed by a step of
+  zero (one late timecode, not a skip), which leaves about 19 frames really
+  skipped, one every 15 s. It is the same with its Wi-Fi off (session 078).
+- With Wi-Fi still on, 55013 pinged like Wi-Fi (about 5 ms, 4 lost), so its
+  video may have used it. 55011 and 55066 were pinged at the addresses they
+  used on Wi-Fi in session 076 and answered in about 60 ms, typical of an idle
+  Wi-Fi radio. Session 078, with their Wi-Fi off, gave the same repeats, so it
+  made no difference here.
+- 1-4 drops per camera in 5.5 minutes, as before. The timing captures from
+  this run hold the data to explain them; not analyzed yet.
+
+### Session 078: camera Wi-Fi off (2026-12-10)
+
+The same six cameras at 1080p60, with Wi-Fi turned off in 55011, 55013 and
+55066, recorded for 6 min (10:08:32-10:14:39). Every camera that answered
+pings did so in 0.5 ms. Every slot holds a frame, and no segment has a
+timestamp gap. Three feeds fell behind live twice from 10:11:28 (section 10);
+the 178 s before that:
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Repeated frames | 0.028% | 0.14% | 0.056% | 0.26% | 0.037% | 0.047% |
+
+- 55013 on a cable still repeats 0.14%. It sends 59.937 fps: by its own
+  timecode it really skips about one frame every 16 s (11 in 180 s), and about
+  100 of its timecodes come late. The skips are the camera's own.
+- 55037's 0.26% comes from its clock letting go once, at 10:09:22.
+- The rest repeat 0.03-0.06%, as in session 077.
+
+### Session 089 (2026-12-10)
+
+The same six cameras on cables, recorded for 21.7 min (12:39:03-13:00:46),
+with the app set to the A1000 for its drawing (section 10). Every slot holds a
+frame, and no segment has a timestamp gap. Outside a 2-minute episode in which
+four feeds fell behind live (section 10):
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Repeated frames | 0.013% | 0.011% | 0.010% | 0.011% | 0.042% | 0.052% |
+
+55013 sent 59.995 fps, with no skipped frames and no late timecodes in 450 s
+of capture, unlike sessions 077 and 078. What changed is not known.
+
+### 60 fps, not 59.94: keep `target_fps = 60`
+
+The cameras average about 59.93 fps on the PC's clock (session 076: 59.929,
+59.934, 59.926, counted as frames recorded, less repeats, plus drops). That is
+60 fps less the frames they skip. They are not 59.94 fps (60000/1001) cameras,
+the usual "60 fps" mismatch (`REPLAY_SEAM_GLITCH.md` section 8.2, item 2).
+
+`target_fps` only sets the rate the app writes: `videorate`'s caps and the
+clock's slots (`_output_fps` in `ndi_receiver.py`). NDI cannot ask a camera for
+a rate, so the camera sends the same frames at any setting. The setting decides
+how many slots each second has to fill, and so how many repeats there are.
+
+At a 60 fps output, a 59.94 camera needs a repeat every 16.7 s without fail. In
+session 076 each camera went much longer with no repeat and no drop:
+
+| | 55011 | 55013 | 55066 |
+|---|---|---|---|
+| Longest stretch with no repeat and no drop | 57 s | 43 s | 49 s |
+| Repeats a 59.94 camera would need in it | 3.4 | 2.6 | 2.9 |
+
+- The clock can take up at most a frame or two of drift: 0.75 of a slot on the
+  output grid, and video stays within about 15 ms of the receiver's times. So
+  in those stretches the cameras sent 60 frames a second.
+- The repeats come 1.5-57 s apart, not evenly, and 71 of 82 land where the
+  timecode shows a missing frame. The final run saw 42 frames skipped at once,
+  which a rate mismatch cannot do.
+- With cables (session 077), five cameras sent 59.99-60.00 fps. 55013 sent
+  59.93 fps, from frames its own timecode shows skipped, not from a 59.94
+  clock.
+
+So keep `target_fps = 60`. At 59.94, `videorate` would drop a real frame about
+every 16.7 s while a camera sends 60, and its skips would still need their
+repeats. At any fixed output rate, the repeats cannot go below the camera's own
+skips.
+
+### Wi-Fi against cables
+
+Until session 077, every live run of the frame clock had the cameras on Wi-Fi
+and the PC on wired Ethernet: session 076 by the operator's account, the final
+run by its pings. Pings to the cameras, and the longest gap between frames each
+second (median per run):
+
+| | Camera pings (median) | Pings lost | Longest gap between frames each second |
+|---|---|---|---|
+| Dec 4-5 (sessions 059-066) | 0.5 ms | 5 of about 8,000 | 56 ms |
+| Final run (2026-12-09/10), Wi-Fi | 13-16 ms | 12-17 of about 378 a run | 87-93 ms |
+| Session 076, Wi-Fi | 6.3 ms | 6 of about 675 | 72 ms |
+| Session 077, cabled cameras (55014, 55037, 47800) | 0.5 ms | 0 of about 780 | 52-60 ms |
+
+With cables the repeats fell from 0.11-0.13% to 0.02-0.04% (session 077). So
+Wi-Fi caused most of the skipped frames, and most of the floor measured on
+Wi-Fi.
+
+### Not yet checked
+
+- A full game, and unplugging and reconnecting a camera mid-game (each
+  pipeline build gets a fresh clock: 5 s of the receiver's own times).
+- Audio against picture, by ear and eye.
+- What causes the few drops, each paired with a repeat a few seconds away. The
+  timing captures from sessions 077 and 078 (`<base_data_dir>/logs/ndi_timing/`,
+  2026-12-10 09:16 and 10:08) hold the data.
+- An A/B in one sitting with `ndi_frame_spacing = false`. The "before" numbers
+  are from earlier sessions and from the captured times above.
+

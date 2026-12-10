@@ -13,12 +13,15 @@ bin's actual playback is owned by the parent pipeline.
 
 from __future__ import annotations
 
+from datetime import datetime
 from fractions import Fraction
 import importlib
 import logging
+from pathlib import Path
 from typing import Any
 
 from app.core.models import AudioChunk, AudioFormat, IngestTelemetry, MediaFrame
+from app.media.frame_spacing import FrameClock, FrameTimingCapture
 from app.media.source_interface import PipelineMode, SourceInterface
 
 LOGGER = logging.getLogger(__name__)
@@ -59,11 +62,17 @@ class NDIReceiver(SourceInterface):
         target_fps: float,
         timestamp_mode: str | None = None,
         working_format: str | None = None,
+        frame_spacing: bool = True,
+        timing_capture_seconds: float = 0.0,
+        timing_capture_dir: Path | None = None,
     ) -> None:
         self._source_name = source_name
         self._feed_id = feed_id
         self._ndi_name = ndi_name
         self._timestamp_mode = timestamp_mode or DEFAULT_NDI_TIMESTAMP_MODE
+        self._frame_spacing = frame_spacing
+        self._timing_capture_seconds = max(0.0, float(timing_capture_seconds))
+        self._timing_capture_dir = timing_capture_dir
         normalized_format = (working_format or DEFAULT_WORKING_FORMAT).strip().upper()
         if normalized_format not in VALID_WORKING_FORMATS:
             raise ValueError(
@@ -191,7 +200,7 @@ class NDIReceiver(SourceInterface):
         which is correct, and the record branch's own `videoconvert` has
         nothing left to do.
         """
-        fps_fraction = Fraction(str(self._target_fps)).limit_denominator(1000)
+        fps_fraction = self._output_fps()
         return (
             f"video/x-raw,format={self._working_format},"
             f"width={self._frame_width},height={self._frame_height},"
@@ -209,6 +218,7 @@ class NDIReceiver(SourceInterface):
                 "audio_src_pad": Gst.Pad,         # link to audio tee.sink
                 "ingest_frame_pad": Gst.Pad,      # one buffer per frame NDI delivered
                 "rate_element": Gst.Element,      # videorate (drop/duplicate counters)
+                "frame_spacer": FrameClock,       # or None; applied at ingest_frame_pad
             }
 
         or None on failure. Layout (matches the canonical gst-plugins-rs
@@ -325,10 +335,11 @@ class NDIReceiver(SourceInterface):
             return None
 
         LOGGER.info(
-            "NDI chain built for feed_id=%s ndi_name=%r timestamp_mode=%s",
+            "NDI chain built for feed_id=%s ndi_name=%r timestamp_mode=%s frame_spacing=%s",
             self._feed_id,
             self._ndi_name,
             self._timestamp_mode,
+            self._frame_spacing,
         )
         # Stash references for the caller's `link_native_chain_static`.
         self._native_source = source
@@ -346,7 +357,39 @@ class NDIReceiver(SourceInterface):
             # (pre drop/duplicate), so it's the honest point for source_fps.
             "ingest_frame_pad": video_rate.get_static_pad("sink"),
             "rate_element": video_rate,
+            # New for each build, so a reconnected camera starts afresh.
+            "frame_spacer": self._make_frame_spacer(),
         }
+
+    def _make_frame_spacer(self) -> FrameClock | None:
+        """A fresh spacer, or None when neither spacing nor a timing capture is on.
+
+        With spacing off but a capture on, the spacer is built switched off: it
+        changes no time and only records.
+        """
+        capture = None
+        if self._timing_capture_seconds > 0 and self._timing_capture_dir is not None:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = Path(self._timing_capture_dir) / f"{self._feed_id}_{stamp}.csv"
+            capture = FrameTimingCapture(path, self._timing_capture_seconds)
+            LOGGER.info(
+                "frame timing capture for feed_id=%s: %.0f s to %s",
+                self._feed_id,
+                self._timing_capture_seconds,
+                path,
+            )
+        if not self._frame_spacing and capture is None:
+            return None
+        return FrameClock(
+            self._feed_id,
+            enabled=self._frame_spacing,
+            output_fps=float(self._output_fps()),
+            capture=capture,
+        )
+
+    def _output_fps(self) -> Fraction:
+        """The frame rate the chain's `videorate` makes."""
+        return Fraction(str(self._target_fps)).limit_denominator(1000)
 
     def link_native_chain_static(self) -> bool:
         """Link the static-side connections after caller adds elements to pipeline.

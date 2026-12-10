@@ -207,6 +207,89 @@ class TelemetryHubRateConversionSamplerTests(unittest.TestCase):
         self.assertIn("vrate_drop_per_s=0.00", captured.output[0])
         self.assertIn("vrate_dup_per_s=0.00", captured.output[0])
 
+    def test_spacer_counters_reach_the_log_line(self) -> None:
+        hub = TelemetryHub()
+        hub.register("ndi", "NDI")
+        totals = {
+            "dropped": 0,
+            "duplicated": 0,
+            "spacer_frames": 1000,
+            "spacer_spaced": 900,
+            "spacer_stops": 4,
+            "spacer_slips": 7,
+        }
+        hub.register_rate_conversion_sampler("ndi", lambda: dict(totals))
+        with self.assertLogs("app.core.telemetry", level="INFO"):
+            hub._log_all_snapshots()
+        totals.update(spacer_frames=1060, spacer_spaced=930, spacer_stops=6, spacer_slips=8)
+        with self.assertLogs("app.core.telemetry", level="INFO") as captured:
+            hub._log_all_snapshots()
+        self.assertIn("spaced_pct=50 spacer_stops=2 spacer_slips=1", captured.output[0])
+
+    def test_a_feed_without_a_spacer_logs_minus_one(self) -> None:
+        hub = TelemetryHub()
+        hub.register("ndi", "NDI")
+        hub.register_rate_conversion_sampler("ndi", lambda: {"dropped": 0, "duplicated": 0})
+        with self.assertLogs("app.core.telemetry", level="INFO") as captured:
+            hub._log_all_snapshots()
+            hub._log_all_snapshots()
+        self.assertIn("spaced_pct=-1 spacer_stops=0 spacer_slips=0", captured.output[-1])
+
+
+class FeedMetricsSpacerTests(unittest.TestCase):
+    """Frame spacer totals → share of frames re-timed and stops per interval."""
+
+    def _metrics(self) -> FeedMetrics:
+        return FeedMetrics(feed_id="ndi", display_name="NDI", clock=FakeClock())
+
+    def _set(
+        self, metrics: FeedMetrics, frames: int, spaced: int, stops: int, slips: int = 0
+    ) -> None:
+        metrics.set_rate_conversion_totals(
+            dropped=0,
+            duplicated=0,
+            spacer_frames=frames,
+            spacer_spaced=spaced,
+            spacer_stops=stops,
+            spacer_slips=slips,
+        )
+
+    def test_no_spacer_reads_minus_one(self) -> None:
+        metrics = self._metrics()
+        metrics.set_rate_conversion_totals(dropped=0, duplicated=0)
+        snap = metrics.snapshot()
+        self.assertEqual(snap.spaced_pct, -1.0)
+        self.assertEqual(snap.spacer_stops, 0)
+
+    def test_first_sample_only_sets_baseline(self) -> None:
+        metrics = self._metrics()
+        self._set(metrics, 5000, 2500, 40)
+        self.assertEqual(metrics.snapshot().spaced_pct, -1.0)
+        self.assertEqual(metrics.snapshot().spacer_stops, 0)
+
+    def test_share_and_stops_come_from_deltas(self) -> None:
+        metrics = self._metrics()
+        self._set(metrics, 600, 0, 0, 2)
+        self._set(metrics, 660, 45, 3, 5)
+        snap = metrics.snapshot()
+        self.assertAlmostEqual(snap.spaced_pct, 75.0)
+        self.assertEqual(snap.spacer_stops, 3)
+        self.assertEqual(snap.spacer_slips, 3)
+
+    def test_no_new_frames_reads_zero(self) -> None:
+        metrics = self._metrics()
+        self._set(metrics, 600, 300, 1)
+        self._set(metrics, 600, 300, 1)
+        self.assertEqual(metrics.snapshot().spaced_pct, 0.0)
+
+    def test_a_fresh_spacer_after_a_rebuild_rebaselines(self) -> None:
+        metrics = self._metrics()
+        self._set(metrics, 6000, 5000, 9)
+        self._set(metrics, 60, 0, 0)
+        self.assertEqual(metrics.snapshot().spaced_pct, -1.0)
+        self._set(metrics, 120, 60, 0)
+        self.assertAlmostEqual(metrics.snapshot().spaced_pct, 100.0)
+
 
 class TelemetryHubTests(unittest.TestCase):
     def test_register_returns_same_metrics_for_repeat_id(self) -> None:

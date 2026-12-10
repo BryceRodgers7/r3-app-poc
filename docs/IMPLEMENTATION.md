@@ -518,6 +518,38 @@ JPEG recording used 0.78 cores with BGR, 0.60 with NV12 and 0.43 with NV12 +
 software `jpegenc`, 1.15 with NV12 and `qsvjpegenc`. Decoded colours match
 the BGR path within about 2/255 on average (saturated colour bars within 3).
 
+**Frame spacing (NDI).** The probe on the ingest `videorate`'s sink pad gives
+each frame an evenly spaced time (`app/media/frame_spacing.py:FrameClock`,
+`[media] ndi_frame_spacing`, on by default). Each pipeline build gets a fresh
+`FrameClock`:
+
+- Frames keep the receiver's times for the first 3 s after connecting (still
+  settling), then 2 s while the clock locks: a straight line fitted to the
+  receiver times, with a check that they scatter less than 0.6 of a frame. A
+  sender whose frames are not that even keeps its times for good.
+- Once locked, each frame takes the next slot of the clock. The clock's slot
+  length and position follow the receiver times slowly (a 2 s loop, on errors
+  averaged over 8 frames), so video stays with its audio and the other cameras:
+  1 s averages within about 15 ms of the receiver times.
+- Each time is then put on a slot of the chain's output rate (`videorate`'s),
+  the one after the last frame's unless the clock is more than 0.75 of a slot
+  from it (`GRID_HYSTERESIS`). `videorate` then passes frames one for one.
+- A frame the camera never sent: from its NDI timecode, a step of a whole
+  number of frames (two or more) followed by a step of one, with the receiver
+  times agreeing; otherwise from the receiver times sitting about a whole frame
+  ahead for 30 frames. The clock and the output slots skip that many slots, so
+  the recording repeats a frame right there. The timecode is used only if its
+  rate matched the receiver times' within 2% while locking.
+- One odd frame changes nothing (two in a row 100 ms or more off are needed).
+  Up to 2 s of missing frames are skipped slot by slot; a longer jump, time
+  going back, or more than 6 slips in 10 s make the clock let go and lock again.
+
+`counters()` feeds the per-second telemetry line: `spaced_pct`,
+`spacer_stops` (let go) and `spacer_slips` (slots skipped).
+`[media] ndi_timing_capture_seconds` makes each NDI feed write every frame's
+times to `<base_data_dir>/logs/ndi_timing/` (`FrameTimingCapture`, on its own
+writer thread). Why it exists, and measurements: `NDI_OPEN_BUGS.md` section 9.
+
 Preview branch shape depends on `source.pipeline_mode`:
 
 - **NATIVE** + not `force_python_push_preview` → native preview branch
@@ -1358,7 +1390,8 @@ RECORDING_ERROR` and sustained preview saturation drives
 `FeedState DEGRADED` (slice 3.B).
 
 For native (NDI) feeds, `source_fps` is ticked by a probe on the
-ingest `videorate`'s sink pad (`PipelineManager._on_ingest_frame_probe`)
+ingest `videorate`'s sink pad (`PipelineManager._on_ingest_frame_probe`,
+which also re-times the frame, section 5.1)
 — i.e. the sender's real rate, ahead of rate conversion and the tee.
 It used to be ticked on the preview branch past the leaky preview
 queue, which made it identical to `preview_fps`. `python_push` feeds
