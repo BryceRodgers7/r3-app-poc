@@ -24,6 +24,10 @@ first round used one camera; the second used two, at 1280x720@60.
 > as not bugs (section 7).
 > **Update (2026-12-10):** the dropped and repeated frames at 60 fps are fixed
 > (section 9), confirmed on all six cameras with cables (sessions 077, 078).
+> With six cameras, a group of feeds (those decoded on one GPU) can fall
+> seconds behind live together when that GPU is overloaded; a maximized
+> referee window with a zoomed tile, during a replay, does it (section 10,
+> **open**).
 
 Four-feed numbers in the older notes come from one camera configured as four
 `[[feeds]]`. "Original code" means commit `0a894f1`, before any of the UI work.
@@ -270,6 +274,8 @@ produce these.
 | Repeated / skipped frames when stepping across a segment seam | Not NDI-specific. Segment times disagree with the files and a hole sits between segments. Causes, measurements and the 6-8 feed / 60 fps outlook are in [`REPLAY_SEAM_GLITCH.md`](REPLAY_SEAM_GLITCH.md) |
 | Stale "Unable to connect to source." | Set once in `PlaybackController.initialize` and never cleared; shows on any tile that has no replay frame. Clear it when a feed connects |
 | False error at startup | `recording_branch_saturated` (ERROR) can fire while feeds connect, before any recording. The queue drains in about 3 s and nothing is lost. May no longer happen now the record valve is closed at startup |
+| False disk-budget error at startup (**open**, seen 2026-12-10) | `disk_budget_over` (ERROR) estimated 213.6 MB/s for six 1080p60 cameras against a 200 MB/s budget; session 077 wrote about 75 MB/s. The estimate takes MJPEG as a tenth of raw RGB (`disk_budget.py`); these cameras' footage comes out at about a twentieth to a thirtieth |
+| Network pings can go to a stale address (**open**, seen 2026-12-10) | `network_diagnostics` pings each camera by name, which Windows resolves when the ping starts. In session 078, 55066's name still resolved to its old Wi-Fi address (192.168.0.70) after its Wi-Fi was turned off, so all 173 pings were lost while its video was fine. In 077, 55011 and 55066 were pinged at their Wi-Fi addresses. Pinging the address the video comes from would avoid it (not checked whether the NDI receiver exposes it) |
 | `audio_missing` warning timing | The check now runs from the ingest probe, since the record branch's probe no longer sees buffers before Start |
 | Pre-existing test failures | `test_returns_only_dirty_sessions`, `test_disk_log_emits_after_set_path`, and on Python 3.12 `test_sampler_totals_reach_snapshot`. The first two fail on the original code too. (`test_long_form_export` `MainCliEncodingTests` used to be listed here; those tests were rewritten for the `mp4_encode` engine and pass.) |
 | Intermittent test-process crash | The whole test process sometimes died with Windows `0xc0000374` (heap corruption), printing no summary and exiting 127 under Git Bash. One cause was the real `qsvjpegenc` tests in `tests/test_native_yuv.py`: it is the bug in section 6, and they now run only with `R3_TEST_QSV=1`. `python -X faulthandler -m unittest ...` shows the stack of any other crash |
@@ -758,3 +764,215 @@ Wi-Fi.
 - An A/B in one sitting with `ndi_frame_spacing = false`. The "before" numbers
   are from earlier sessions and from the captured times above.
 
+---
+
+## 10. A group of feeds falls behind live together (**open**, found 2026-12-10)
+
+### What happens
+
+With six cameras at 1080p60, a group of feeds (three, or four in session 089)
+falls behind live together, their delays matching to within tens of
+milliseconds, then catches up by delivering 65-75 frames a second. The other
+feeds stay within about 50 ms. In the live tiles the group is visibly out of
+step with the rest; in the recording it repeats and drops frames and runs
+behind the other cameras.
+
+| Session | Feeds behind | How far | Recording of those feeds | While |
+|---|---|---|---|---|
+| 060 (2026-12-04) | 1, 3, 5 | Down to about 35 fps | | Worst during an 88 s Snipping Tool screen recording |
+| 077 (09:21:58-09:24:40) | 1, 3, 5 | 2-3 s, 5 s at worst | 5.4-6.4% repeats, freezes up to 31 frames, 245-458 drops; about 2 s (up to 2.9 s) behind the other cameras | Replay use in a challenge review |
+| 078 (10:11:28-10:12:31) | 4, 5, 6 | 0.2-0.3 s | | Each replay play |
+| 078 (10:13:30-10:14:40) | 4, 5, 6 | Up to about 1 s | About 1% repeats, freezes up to 3 frames; up to 0.6 s behind the other cameras | No replay; Task Manager open around then |
+| 084 (12:01:00-12:02:40) | 2, 4, 6 | Up to 4.5 s | Up to 4 s behind the other cameras | Not known |
+| 088 (12:21:50-12:22:50) | 1, 5, 6, then 2, 3, 4 | Up to 0.5 s, then 0.36 s | | Replay plays in a challenge |
+| 089 (12:46:45-12:48:40) | 1, 2, 3, 5 | Up to 6.0 s | 6.4-7.5% repeats, freezes up to 32 frames, 101-147 drops; up to 5.4 s behind the other cameras | Replay plays; the app's own drawing load jumped (below) |
+| 093 (14:28:30-14:28:55) | 2, 5, 6 | Up to 1.2 s | | Referee window maximized, a tile zoomed and panned, replay playing (below) |
+| 093 (14:31:50-14:32:20) | all six | 0.12-0.2 s | | The same, repeated; replay itself down to 4-7 frames a second |
+
+In 078 the operator saw the live tiles go out of sync with Task Manager open
+(the operator called it Process Explorer at the time), and come back into sync
+once it was closed. Task Manager showed the
+Intel GPU at 97%, the NVIDIA A1000 at 34% and the CPU at 35%. Each feed's frame
+clock lets go many times in an episode (15-16 in 077, 9-11 in 089): it is built
+for even frame times, and these are not.
+
+### Which feeds: the streams one GPU decodes
+
+| Session | Order the feeds' video started | Feeds behind |
+|---|---|---|
+| 060 | 6, 1, 2, 3, 4, 5 | 1, 3, 5 |
+| 077 | 4, 5, 2, 1, 6, 3 | 1, 3, 5 |
+| 078 | 3, 4, 2, 5, 1, 6 | 4, 5, 6 |
+| 084 | 1, 5, 3, 6, 2, 4 | 2, 4, 6 |
+| 088 | 5, 1, 6, 2, 3, 4 | 1, 5, 6, then 2, 3, 4 |
+| 089 | 6, 5, 3, 2, 1, 4 | 1, 2, 3, 5 |
+| 093 | 6, 5, 2, 1, 3, 4 | 2, 5, 6 |
+
+The order is that of the `NDI demux pad-added ... pad='video'` lines in
+`app.log`. Which cameras fall behind changes from run to run (55037 and 47800
+were fine in 077 and behind in 078), so it is not the cameras or their
+settings. In 060, 077 and 078 the group was the 2nd, 4th and 6th to start, but
+084 and 089 break that, so the start order does not predict it. What fits every
+run is that the group is the streams decoded on one GPU (next section): three
+and three in most runs, and in 089, by the GPU loads, four on the A1000 and two
+on the Intel GPU, with the four falling behind.
+
+### GPU readings (sessions 088 and 089)
+
+Windows' `GPU Engine` performance counters give each process's use of each
+engine of each GPU, every second. They were logged during sessions 088, 089
+and 091 with `tools/gpu_engine_log.ps1` (README, "GPU engine log"), which
+reads `\GPU Engine(*)\Utilization Percentage` and names each GPU as Windows
+reports it.
+
+- The app decodes video on both GPUs: python uses both video-decode engines of
+  the Intel GPU and both of the A1000. The NDI library splits the streams.
+- From the loads, a 1080p60 stream costs about 12.5% of an Intel decode engine
+  and about 9% of an A1000 one. That fits three and three in 088 (Intel 24% +
+  13%, A1000 14% + 13%) and two and four in 089 (Intel 13% + 13%, A1000 18% +
+  18%).
+- On this PC both monitors are on the Intel GPU (motherboard outputs); the
+  A1000 drives no display. Windows draws the desktop on the Intel GPU (30-35%
+  of its drawing engine with the app running).
+
+Setting `python.exe` and `python3.14.exe` (`C:\msys64\ucrt64\bin`) to "High
+performance" in Windows Settings > System > Display > Graphics, on
+2026-12-10, moved the app's drawing to the A1000 (36-40% of its drawing
+engine, plus 6% of a copy engine for the cross-GPU copies; the app's share of
+the Intel drawing engine fell to 12-13%). It did not move the decoding, and it
+did not stop the lag (sessions 088 and 089).
+
+### What sets it off: a large referee window with a zoomed tile (session 093)
+
+Session 093 (2026-12-10, setting above in place, three and three split)
+tried one thing at a time during a replay, then together. The figure is the
+app's own share of the Intel drawing engine (the engine as a whole in
+brackets); the feeds' delays are against live.
+
+| What was on screen (session 093) | App's share of the Intel drawing engine | Feeds |
+|---|---|---|
+| Normal window, live only | 17-19% (43-58%) | 20-50 ms |
+| Normal window, replay at 1x (14:22:30-14:22:55) | 19-22% (61-66%) | about 60 ms |
+| A tile zoomed and panned, replay at 1x (14:23:15-14:23:40) | 34-39% (69-74%) | about 60 ms |
+| Slow motion, 1/6x (14:24:35-14:25:10) | 18-20% | 40-67 ms |
+| Stepping frame by frame, paused (14:25:35-14:26:05) | 18-19% | within 70 ms |
+| Referee window enlarged, live only (14:26:10-14:27:10) | 30-31% (50-57%) | within 80 ms |
+| Enlarged, replay at 1x (14:27:15-14:27:40) | 34-37% (69-77%) | 63-96 ms |
+| Maximized, replay at 1x (14:28:00-14:28:20) | 39-41% (71-80%) | 70-125 ms |
+| **Maximized, a tile zoomed and panned, replay at 1x (14:28:30-14:28:50)** | **74-78% (91-97%)**; A1000 71-82% | **2, 5 and 6 up to 1.2 s behind**; the others under 0.35 s |
+| **The same, repeated (14:31:50-14:32:15)** | **70-72% (94-99%)**; A1000 73-77% | all six 0.12-0.2 s behind |
+| Maximized on the other monitor, zoomed, replay (14:32:35-14:32:56) | 53-56% (89-92%) | 100-147 ms |
+| The same, live only (14:33:00-14:33:35) | 48-49% (64-80%) | 83-139 ms |
+
+- The app's drawing cost grows with the referee window's size and with zoom,
+  and is lower when fewer frames are shown (slow motion, stepping). Both
+  monitors are 1920x1080 at 60 Hz, so moving the window between them changes
+  nothing by itself.
+- With both a maximized window and a zoomed tile, both GPUs' drawing engines
+  fill up during a replay, and the replay itself drops to 3-7 frames a second
+  per camera (replay decoding 42-57 ms a frame, against 22-28 ms).
+- How far the live feeds fall behind varies: 1.2 s for a group the first time,
+  0.2 s for all six the second. They catch up within about 5 s of the load
+  dropping.
+
+### Session 089 (before 093): what did not set it off
+
+| Test (session 089, setting above in place) | Result |
+|---|---|
+| Replay alone (12:40:24-12:40:49, 12:46:04-12:46:40) | Nothing |
+| Task Manager alone, live view (12:42-12:44) | Nothing |
+| A window over the tiles, live view (12:54) | Nothing |
+| A window over the replay tiles, with a replay playing (12:56:36-12:57:02) | Nothing |
+| Task Manager in replay mode, with a replay playing (12:58-13:00) | Nothing |
+| Session 091 (three and three split): Task Manager covering both screens, a challenge open, then a replay for 2.5 min with Task Manager's Performance tab on the GPU page (13:29:30-13:33:56) | Nothing |
+| 12:46:45-12:49:10, Task Manager open (which tab is not known) | Below |
+
+At 12:46:45 the app's own share of the Intel drawing engine went from 13% to
+44-73% (the engine as a whole to 86-99%), and the A1000's drawing engine from
+about 40-50% to 68-83%. The four feeds on the A1000 then fell behind while
+replay played, to 6 s at 12:48:35. They caught up within 4 s of the replay
+stopping (12:48:36), although the load stayed high, and the load dropped back
+to normal the moment Task Manager closed (about 12:49:10), not when the
+challenge closed (12:49:39). So the lag needed both the extra load and a replay
+playing.
+
+Task Manager did not cause the load at 12:42 or 12:58, nor in session 091
+with it covering both screens and showing its GPU graphs through a 2.5-minute
+replay. The jump at 12:46:45 matches session 093's maximized window with a
+zoomed tile (the same app share and engine totals), and the operator confirmed
+zooming and resizing the referee window during that challenge. Task Manager
+closing at 12:49:10 was a coincidence of timing.
+
+### Cause
+
+The NDI library decodes with the Windows video decoder (`[media]
+ndi_cuda_decode = false`) and splits the streams between the PC's two GPUs.
+When one GPU is overloaded, the streams it decodes fall behind together; the
+frames queue on the receiving side, which is why they arrive faster than real
+time once it clears. The overload comes mostly from the app itself: its cost
+of putting six live tiles (and the replay) on screen grows with the referee
+window's size and with zoom (session 093). Which GPU gets overloaded depends on
+where that drawing lands: in 060-084 the Intel GPU (which also drives the
+display and, before the setting above, all the app's drawing); since the
+setting, both, with the A1000 doing the app's drawing and the Intel GPU the
+copies to the screen. Other programs on the Intel GPU (a screen recording in
+060) add to it.
+
+Where the cost comes from (from the code, not yet measured piece by piece):
+
+- During replay each referee tile's live d3d11 surface keeps running, hidden
+  behind the replay picture, at 60 fps (`VideoWidget.display_frame`: "leaves
+  the d3d11 native surface running invisibly behind it"). Zooming a tile in
+  replay also re-sizes that hidden surface (`_set_view` calls
+  `_push_native_render_rect` whatever is on show), so the GPUs draw a large
+  zoomed live picture nobody sees, while the replay itself is drawn on the CPU
+  path (`visible_source_rect`, which already crops to the visible part).
+- A zoomed live tile draws the whole zoomed picture, not just the part shown.
+  `app/ui/feed_view.py` gives the d3d11 sink a render rectangle as big as the
+  zoomed picture, which the tile's window then clips, so the sink's swapchain
+  grows with the square of the zoom: a 640x360 tile at 4x is drawn at
+  2560x1440, at 8x at 5120x2880 (seven times a 1920x1080 screen), 60 times a
+  second. It crops the frame before the sink (`native_view`, crop levels 1/2
+  and 1/4) only when that rectangle would pass `MAX_SURFACE_PIXELS`
+  (9288x5224), because level 1 (no crop) is tried first.
+- Bigger tiles (a larger or maximized referee window) mean bigger swapchains
+  for all six live tiles, even unzoomed.
+- With the app drawing on the A1000 and the monitors on the Intel GPU, each
+  presented frame is also copied to the Intel GPU, so both GPUs carry it.
+
+From the timing captures (delay = arrival at the app less the camera's
+timecode, against the same camera's first minute) and the logs:
+
+- The group's delays match to within tens of milliseconds in every 2 s,
+  including small joint bumps before the main events.
+- Not the network: pings to the cabled cameras stayed at 0.5 ms, and the
+  network adapter logged no discards or errors.
+- Not the disk: writes held at about 75 MB/s, and the recording queues stayed
+  nearly empty.
+- When it happens, replay's decoding (on the CPU, `cv2.imdecode`) slows too:
+  from 20-30 ms to 33-62 ms a frame (077, 078, 088). In 089, without the
+  extra load, it took 20-27 ms.
+
+Decoding everything on the A1000 is not an option as things stand: the CUDA
+path tops out at about 157 frames a second of 1080p (section 8), and six
+cameras at 60 fps need 360.
+
+### Next
+
+- Stop drawing what is not on show: while a tile shows replay, do not push a
+  zoomed render rectangle to its hidden live surface (send it when the tile
+  returns to live), and consider pausing the hidden live surfaces altogether
+  during replay. Mind the black-tiles-entering-replay issue (section 3) when
+  changing what runs behind the replay.
+- Make zoom cheap: crop the frame to the visible part before the sink at every
+  zoom, so a zoomed tile's swapchain stays near the tile's size. The smallest
+  change is for `native_view` to prefer the most-cropped level that still holds
+  the view (1/2 from 2x, 1/4 from 4x) instead of level 1; that keeps the
+  surface within 1-4 times the tile's area instead of up to 64 times. Then
+  repeat session 093's maximized + zoom + replay test with the GPU engines
+  logged.
+- Take the display off the Intel GPU: plug the monitors into the A1000 (needs
+  mini DisplayPort cables). Then decide whether to keep the "High performance"
+  setting.
+- Consider capping how far a feed may fall behind live (drop frames to catch
+  up), so the referee's views stay in step even when a GPU is overloaded.
