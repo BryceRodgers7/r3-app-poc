@@ -302,6 +302,8 @@ class PipelineManager:
         # Native sources' ingest `videorate`, polled by
         # `sample_rate_conversion` for drop / duplicate counters.
         self._ingest_rate_element: Any | None = None
+        # Re-times native frames in `_on_ingest_frame_probe`; set per build.
+        self._frame_spacer: Any | None = None
         self._bus: Any | None = None
         self._tee_request_pads: list[Any] = []
         self._audio_tee_request_pads: list[Any] = []
@@ -1330,6 +1332,7 @@ class PipelineManager:
                         None,
                     )
                 self._ingest_rate_element = chain.get("rate_element")
+                self._frame_spacer = chain.get("frame_spacer")
                 self._appsrc = None
             else:
                 appsrc = self._make_element("appsrc", "source_appsrc")
@@ -1352,6 +1355,7 @@ class PipelineManager:
                     raise RuntimeError("Failed to link the GStreamer source path.")
                 self._native_source_bin = None
                 self._ingest_rate_element = None
+                self._frame_spacer = None
                 self._appsrc = appsrc
 
             self._pipeline = pipeline
@@ -1504,6 +1508,9 @@ class PipelineManager:
     def sample_rate_conversion(self) -> dict[str, int] | None:
         """Read the ingest `videorate`'s cumulative `drop` / `duplicate` counters.
 
+        Also the frame spacer's cumulative counters (`spacer_frames`,
+        `spacer_spaced`, `spacer_stops`, `spacer_slips`) when the feed has one.
+
         Returns None for sources without an ingest rate converter
         (`python_push`) or before the pipeline is built. Used by the
         telemetry hub's periodic sampler; errors are swallowed like
@@ -1513,10 +1520,14 @@ class PipelineManager:
         if element is None:
             return None
         try:
-            return {
+            totals = {
                 "dropped": int(element.get_property("drop") or 0),
                 "duplicated": int(element.get_property("duplicate") or 0),
             }
+            spacer = self._frame_spacer
+            if spacer is not None:
+                totals.update(spacer.counters())
+            return totals
         except Exception:
             return None
 
@@ -1777,13 +1788,26 @@ class PipelineManager:
                 LOGGER.exception("native preview live_sample_callback raised")
         return Gst.PadProbeReturn.OK
 
-    def _on_ingest_frame_probe(self, _pad: Any, _info: Any, _user: Any) -> Any:
-        """Tick `source_fps` once per frame a native source delivered.
+    def _on_ingest_frame_probe(self, _pad: Any, info: Any, _user: Any) -> Any:
+        """Once per frame a native source delivered: re-time it, and count it.
 
-        Sits on the ingest chain ahead of `videorate` and the tee, so the
-        count is the sender's real rate — not the rate-converted stream
-        the preview and record branches see. Metric tick only.
+        Sits on the ingest chain ahead of `videorate` and the tee. So a time
+        changed here is what rate conversion, preview and recording all see,
+        and the count is the sender's real rate, not the converted one. Only
+        the buffer's time is touched, never its pixels.
         """
+        spacer = self._frame_spacer
+        if spacer is not None:
+            try:
+                spacer.apply(info.get_buffer(), self._Gst)
+            except Exception:
+                # Once, not per frame: carry on with the receiver's own times.
+                self._frame_spacer = None
+                LOGGER.exception(
+                    "frame spacing failed for feed_id=%s; turned off until the "
+                    "pipeline is rebuilt",
+                    self._source.get_feed_id(),
+                )
         if self._feed_metrics is not None:
             self._feed_metrics.tick_source()
         self._ingest_frame_count += 1
@@ -3991,6 +4015,7 @@ class PipelineManager:
             self._preview_probe_id = None
             self._pipeline = None
             self._ingest_rate_element = None
+            self._frame_spacer = None
             self._appsrc = None
             self._audio_appsrc = None
             self._bus = None

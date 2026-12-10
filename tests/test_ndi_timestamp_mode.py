@@ -108,6 +108,7 @@ def _bare_pipeline_manager() -> tuple[PipelineManager, FeedMetrics]:
     pm._preview_running = True
     pm._live_sample_callback = None
     pm._ingest_rate_element = None
+    pm._frame_spacer = None
     # The ingest probe also counts frames (the recording-resume worker waits
     # on it) and runs the one-shot audio-missing check; that check is
     # already spent here.

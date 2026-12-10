@@ -161,6 +161,13 @@ class FeedMetricsSnapshot:
     # first tick after a stall ends reports that stall's full length.
     source_age_ms: float = -1.0
     source_gap_max_ms: float = 0.0
+    # NDI frame spacer (`app/media/frame_spacing.py`), over the last sample
+    # interval: the share of frames whose time it set (-1 when the feed has no
+    # spacer), how many times it jumped or went back to the receiver's own
+    # times, and how many slots it skipped for frames the camera never sent.
+    spaced_pct: float = -1.0
+    spacer_stops: int = 0
+    spacer_slips: int = 0
 
     @property
     def record_queue_saturation_pct(self) -> float:
@@ -246,6 +253,10 @@ class FeedMetrics:
         "_rate_totals",
         "_rate_dropped_per_sec",
         "_rate_duplicated_per_sec",
+        "_spacer_totals",
+        "_spaced_pct",
+        "_spacer_stops",
+        "_spacer_slips",
         "_gap_lock",
         "_last_source_at",
         "_gap_bucket",
@@ -286,6 +297,11 @@ class FeedMetrics:
         self._rate_totals: tuple[float, int, int] | None = None
         self._rate_dropped_per_sec = 0.0
         self._rate_duplicated_per_sec = 0.0
+        # (frames, spaced, stops, slips) from the frame spacer at the last sample.
+        self._spacer_totals: tuple[int, int, int, int] | None = None
+        self._spaced_pct = -1.0
+        self._spacer_stops = 0
+        self._spacer_slips = 0
         # Inter-frame gap tracking for `source_age_ms` / `source_gap_max_ms`.
         # The longest gap is kept per whole second (this one and the one
         # before it), so the snapshot's "last ~2 s" needs no per-frame list.
@@ -357,13 +373,27 @@ class FeedMetrics:
         self._queue_time_recording_ms = max(0.0, float(recording_ms))
         self._queue_max_time_recording_ms = max(0.0, float(recording_max_ms))
 
-    def set_rate_conversion_totals(self, *, dropped: int, duplicated: int) -> None:
+    def set_rate_conversion_totals(
+        self,
+        *,
+        dropped: int,
+        duplicated: int,
+        spacer_frames: int | None = None,
+        spacer_spaced: int | None = None,
+        spacer_stops: int | None = None,
+        spacer_slips: int | None = None,
+    ) -> None:
         """Update drop / duplicate rates from `videorate`'s cumulative counters.
 
         Rates are computed against the previous call. A total that goes
         backwards means the pipeline was rebuilt with a fresh `videorate`;
         that sample only re-baselines and reports zero.
+
+        The `spacer_*` totals are the frame spacer's (None: no spacer). They
+        become `spaced_pct`, `spacer_stops` and `spacer_slips` for the same
+        interval.
         """
+        self._set_spacer_totals(spacer_frames, spacer_spaced, spacer_stops, spacer_slips)
         now = self._clock()
         dropped = max(0, int(dropped))
         duplicated = max(0, int(duplicated))
@@ -379,6 +409,35 @@ class FeedMetrics:
             return
         self._rate_dropped_per_sec = (dropped - prev_dropped) / elapsed
         self._rate_duplicated_per_sec = (duplicated - prev_duplicated) / elapsed
+
+    def _set_spacer_totals(
+        self,
+        frames: int | None,
+        spaced: int | None,
+        stops: int | None,
+        slips: int | None,
+    ) -> None:
+        if frames is None or spaced is None or stops is None:
+            self._spacer_totals = None
+            self._spaced_pct = -1.0
+            self._spacer_stops = 0
+            self._spacer_slips = 0
+            return
+        current = tuple(max(0, int(value or 0)) for value in (frames, spaced, stops, slips))
+        previous = self._spacer_totals
+        self._spacer_totals = current
+        if previous is None or any(now < before for now, before in zip(current, previous)):
+            # First sample, or a fresh spacer after a rebuild: re-baseline.
+            self._spaced_pct = -1.0
+            self._spacer_stops = 0
+            self._spacer_slips = 0
+            return
+        new_frames = current[0] - previous[0]
+        self._spaced_pct = (
+            100.0 * (current[1] - previous[1]) / new_frames if new_frames > 0 else 0.0
+        )
+        self._spacer_stops = current[2] - previous[2]
+        self._spacer_slips = current[3] - previous[3]
 
     def _source_timing(self) -> tuple[float, float]:
         """`(age_ms, gap_max_ms)` of the ingest frames; age is -1 before the first."""
@@ -421,6 +480,9 @@ class FeedMetrics:
             rate_duplicated_per_sec=self._rate_duplicated_per_sec,
             source_age_ms=age_ms,
             source_gap_max_ms=gap_max_ms,
+            spaced_pct=self._spaced_pct,
+            spacer_stops=self._spacer_stops,
+            spacer_slips=self._spacer_slips,
         )
 
 
@@ -866,7 +928,8 @@ class TelemetryHub:
             LOGGER.info(
                 "telemetry feed_id=%s source_fps=%.2f preview_fps=%.2f recording_fps=%.2f "
                 "vrate_drop_per_s=%.2f vrate_dup_per_s=%.2f qprv=%d/%d qrec=%d/%d "
-                "qrec_s=%.1f src_age_ms=%.0f src_gap_max_ms=%.0f",
+                "qrec_s=%.1f src_age_ms=%.0f src_gap_max_ms=%.0f "
+                "spaced_pct=%.0f spacer_stops=%d spacer_slips=%d",
                 snap.feed_id,
                 snap.source_fps,
                 snap.preview_fps,
@@ -880,6 +943,9 @@ class TelemetryHub:
                 snap.record_backlog_seconds,
                 snap.source_age_ms,
                 snap.source_gap_max_ms,
+                snap.spaced_pct,
+                snap.spacer_stops,
+                snap.spacer_slips,
             )
             self._evaluate_feed_health(snap)
             self._evaluate_queue_saturation(snap)
@@ -948,6 +1014,10 @@ class TelemetryHub:
             metrics.set_rate_conversion_totals(
                 dropped=int(totals.get("dropped", 0) or 0),
                 duplicated=int(totals.get("duplicated", 0) or 0),
+                spacer_frames=totals.get("spacer_frames"),
+                spacer_spaced=totals.get("spacer_spaced"),
+                spacer_stops=totals.get("spacer_stops"),
+                spacer_slips=totals.get("spacer_slips"),
             )
 
     def _evaluate_queue_saturation(self, snap: FeedMetricsSnapshot) -> None:

@@ -132,6 +132,20 @@ Caveats:
 
 USB / OpenCV / GStreamer-camera ingest was removed in Phase 2.5; `kind = "auto"` now produces a startup error.
 
+## GPU engine log
+
+`tools/gpu_engine_log.ps1` logs every GPU engine's use once a second, for the app and for all programs, from Windows' `GPU Engine` performance counters (the numbers behind Task Manager's GPU graphs). It shows which GPU decodes the cameras' video and which one draws the tiles, and is the tool used for [docs/NDI_OPEN_BUGS.md](docs/NDI_OPEN_BUGS.md) section 10.
+
+Start it before the app, from the repository folder in a second terminal; it waits for the app, then logs until the app exits:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/gpu_engine_log.ps1
+```
+
+- Writes `gpu_engines_<date-time>.csv` in the current folder (`-Out` to choose), with columns `time,adapter,engine,all_pct,app_pct`: one row per GPU engine per second, e.g. `3d_0`, `videodecode_1`, `copy_5`, on a GPU named as Windows reports it.
+- Prints a summary every 10 s: each GPU's drawing (3D) load, all programs and the app, and the app's video decoding.
+- `-Seconds` caps the run (default 3600), `-NoWait` starts logging at once, and `-Process` names the app's processes (default: those starting with `python`).
+
 ## Current vertical slice
 
 - **Two windows:** an **operator** window (live multiview, transport controls) and a **program** window (live multiview only), each with its own `PlaybackController` and `MultiFeedOutputRenderer`.

@@ -22,6 +22,12 @@ first round used one camera; the second used two, at 1280x720@60.
 > (section 6) and the six-camera slowdown and freezing (section 8) are fixed. A
 > second, rare startup crash is open (section 6.1). Two other reports are closed
 > as not bugs (section 7).
+> **Update (2026-12-10):** the dropped and repeated frames at 60 fps are fixed
+> (section 9), confirmed on all six cameras with cables (sessions 077, 078).
+> With six cameras, a group of feeds (those decoded on one GPU) can fall
+> seconds behind live together when that GPU is overloaded; a maximized
+> referee window with a zoomed tile, during a replay, does it (section 10,
+> **open**).
 
 Four-feed numbers in the older notes come from one camera configured as four
 `[[feeds]]`. "Original code" means commit `0a894f1`, before any of the UI work.
@@ -268,6 +274,8 @@ produce these.
 | Repeated / skipped frames when stepping across a segment seam | Not NDI-specific. Segment times disagree with the files and a hole sits between segments. Causes, measurements and the 6-8 feed / 60 fps outlook are in [`REPLAY_SEAM_GLITCH.md`](REPLAY_SEAM_GLITCH.md) |
 | Stale "Unable to connect to source." | Set once in `PlaybackController.initialize` and never cleared; shows on any tile that has no replay frame. Clear it when a feed connects |
 | False error at startup | `recording_branch_saturated` (ERROR) can fire while feeds connect, before any recording. The queue drains in about 3 s and nothing is lost. May no longer happen now the record valve is closed at startup |
+| False disk-budget error at startup (**open**, seen 2026-12-10) | `disk_budget_over` (ERROR) estimated 213.6 MB/s for six 1080p60 cameras against a 200 MB/s budget; session 077 wrote about 75 MB/s. The estimate takes MJPEG as a tenth of raw RGB (`disk_budget.py`); these cameras' footage comes out at about a twentieth to a thirtieth |
+| Network pings can go to a stale address (**open**, seen 2026-12-10) | `network_diagnostics` pings each camera by name, which Windows resolves when the ping starts. In session 078, 55066's name still resolved to its old Wi-Fi address (192.168.0.70) after its Wi-Fi was turned off, so all 173 pings were lost while its video was fine. In 077, 55011 and 55066 were pinged at their Wi-Fi addresses. Pinging the address the video comes from would avoid it (not checked whether the NDI receiver exposes it) |
 | `audio_missing` warning timing | The check now runs from the ingest probe, since the record branch's probe no longer sees buffers before Start |
 | Pre-existing test failures | `test_returns_only_dirty_sessions`, `test_disk_log_emits_after_set_path`, and on Python 3.12 `test_sampler_totals_reach_snapshot`. The first two fail on the original code too. (`test_long_form_export` `MainCliEncodingTests` used to be listed here; those tests were rewritten for the `mp4_encode` engine and pass.) |
 | Intermittent test-process crash | The whole test process sometimes died with Windows `0xc0000374` (heap corruption), printing no summary and exiting 127 under Git Bash. One cause was the real `qsvjpegenc` tests in `tests/test_native_yuv.py`: it is the bug in section 6, and they now run only with `R3_TEST_QSV=1`. `python -X faulthandler -m unittest ...` shows the stack of any other crash |
@@ -490,3 +498,481 @@ frames, so both parts matter. Post-process & Exit, run from the app with CUDA
 hidden, encoded all six cameras with `qsv+nvenc`.
 
 Not tested: a PC whose only GPU is NVIDIA, and games longer than a few minutes.
+
+---
+
+## 9. A few dropped and repeated frames every second at 60 fps (**fixed 2026-12-10, confirmed on six cameras**)
+
+### What happened
+
+Recordings of 60 fps cameras held 2-7% repeated frames, even with nothing else
+wrong, and as many real frames were missing: `videorate` was dropping some
+frames and repeating others to fill the gaps.
+
+### Cause
+
+Six cameras probed together for 90 s (1080p60):
+
+- Every camera's NDI **timestamp** moves in steps of about 10 ms. `ndisrc`'s
+  `receive-time-vs-timestamp` frame times keep that spacing (mostly 11 or 21 ms
+  instead of 16.7).
+- The NDI **timecode** is evenly spaced on the five POVZoom 4K cameras. Three
+  send time of day, two count from camera start-up.
+- The 47800 camera (a cheaper, different model) has a timecode that runs at a
+  tenth of real speed.
+- Frames also arrive in pairs about every 33 ms. That is not the cause: the
+  frame times come from the timestamp, not from arrival.
+
+Another `timestamp-mode` is not the answer: `timestamp` gave every frame a time
+of 0.
+
+### First fix: spacing by the timecode (2026-12-04, replaced)
+
+Each frame took its time from the camera's NDI timecode. Live it only halved
+the repeats: 2.2-3.2% in sessions 066, 072 and 075, against 5.0-5.9% in
+sessions 059 and 060. On the POVZoom cameras one frame in about 117 carries a
+timecode 9-17 ms late (steps of 16.7, then 25-33, then 0.1-8 ms). That switched
+the spacing off every 1-2 s, and it took a second to come back.
+
+### Fix: a frame clock (2026-12-10)
+
+`FrameClock` in `app/media/frame_spacing.py` (`IMPLEMENTATION.md` section 5.1):
+
+- Each frame takes the next slot of a clock that follows the receiver's times
+  slowly, so video stays with its audio and the other cameras.
+- Each time is put on a slot of the output rate, so `videorate` passes the
+  frames one for one.
+- Where the camera skipped frames, the clock skips slots, so the recording
+  repeats a frame right there. The timecode only says where those gaps are.
+- One odd frame changes nothing.
+
+Off switch: `[media] ndi_frame_spacing = false`. The first version's
+`ndi_timecode_spacing` is now refused, with a message naming the new key.
+
+The telemetry line gains `spaced_pct`, `spacer_stops` and `spacer_slips` per
+second. `[media] ndi_timing_capture_seconds` writes each frame's arrival,
+receiver time, timecode and new time to `<base_data_dir>/logs/ndi_timing/`. The
+design was built from those captures.
+
+### What the cameras do
+
+Captured from three POVZoom cameras (55011, 55013, 55066) at 1080p60,
+2026-12-09/10, four minutes each, with the cameras on Wi-Fi (see "Wi-Fi
+against cables" below):
+
+- Receiver times move in 10 ms steps, scatter about 5 ms around their trend,
+  and wander up to about 25 ms over 20 s. Once, on 55013, they all moved 14 ms
+  at once.
+- The cameras really do skip frames, 12-23 in four minutes each by their own
+  timecode, sometimes many at once: 42 frames (0.7 s) on 55011, 20 on 55066.
+  The receiver times then carry on exactly where the clock said. On the PC's
+  clock they send 59.91-59.94 fps on average: 60 fps less the skipped frames,
+  not a 59.94 fps camera (see "60 fps, not 59.94" below).
+- So on Wi-Fi a 60 fps recording of them needs 0.09-0.17% repeated frames.
+  That was the floor there; it was 0.39% and 0.23% in a run with those two
+  long gaps.
+- Frames arrive in bursts, with 80-190 ms gaps about once a second; the
+  receiver times do not follow those.
+- With cables (session 077 below) they skip far less: they send 59.99-60.00
+  fps, and a recording needs 0.01-0.05% repeats. 55013 was the exception in
+  sessions 077 and 078, at 59.93 fps either way (about one frame skipped every
+  15 s by its own timecode); in session 089 it sent 59.995 fps with no skips.
+
+### Measured
+
+Repeats were counted from the recorded MJPEG segments (consecutive packets with
+equal CRCs), in 240 s recordings of the three cameras above, which filmed a
+screen showing a 1/60 s timer.
+
+| | Repeated frames | Repeats the cameras' own skips need |
+|---|---|---|
+| No spacing (sessions 059, 060) | 5.0-5.9% | |
+| Timecode spacing (session 072) | 2.2-2.7% | |
+| Frame clock (final run, 2026-12-10) | 0.11%, 0.16%, 0.15% | 0.09%, 0.17%, 0.13% |
+
+In that final run no camera's clock let go, every second was 100% spaced,
+`videorate` dropped 2 frames per camera in four minutes, and 50 of the 51 gaps
+the cameras left (by their timecode) got their repeat right at the gap.
+
+The same captured times, run through the real `videorate`: 3.0-4.5 drops a
+second with the receiver's times, 0-3 in four minutes with the frame clock.
+
+On the filmed timer, where the camera skipped a frame the recording reads, for
+example, 41, 42, 42, 44 or 01, 03, 03, 04: the gap and the held frame sit side
+by side. Before `FrameClock` placed the repeat from the timecode, the same gap
+showed as a jump, then a separate repeat about 20 frames later.
+
+Video stays within about 15 ms of the receiver's times (1 s averages).
+
+### Session 076 (2026-12-10)
+
+The same three cameras at 1080p60, on Wi-Fi, with the PC on wired Ethernet
+(1 Gbps), recorded for 6 min 5 s. Repeats counted the same way:
+
+| | 55011 | 55013 | 55066 |
+|---|---|---|---|
+| Frames recorded | 21,921 | 21,886 | 21,904 |
+| Slots with no frame | 0 | 0 | 0 |
+| Repeated frames | 29 (0.13%) | 25 (0.11%) | 28 (0.13%) |
+| Repeats in the same second as a skipped slot | 25 | 21 | 25 |
+| Frames `videorate` dropped | 3 | 1 | 1 |
+
+- Every repeat is a single frame. The cameras sent about 59.93 fps on the PC's
+  clock, so the repeats sit at the floor measured above.
+- No clock let go, and every second was 100% spaced.
+- Each drop has a repeat 3-9 s away with no skipped slot near it (on 55011:
+  08:16:21 then 08:16:24, 08:17:09 then 08:17:12, 08:17:55 then 08:17:59), so
+  the picture runs one frame off for a few seconds. Probably the clock drifting
+  across a slot boundary of the output rate (`_on_grid`). Unverified: no timing
+  capture ran. That is no more than the final run's 2 per camera in four
+  minutes. 6 other repeats have neither a skipped slot nor a drop near them.
+- The Wi-Fi was better than in the final run (camera pings 6 ms against
+  13-16 ms, and fewer lost), with the same result. Frames arrived in bursts
+  with gaps up to 169 ms, and the recording queue never held more than 2
+  frames. The PC logged no discards or errors. 7 pings to the cameras were
+  lost, never two in a row, with no effect on the video.
+
+### Session 077: six cameras with cables (2026-12-10)
+
+All six cameras at 1080p60, each on a cable to the switch that the PC is also
+cabled to (55011, 55013 and 55066 also still had Wi-Fi on), recorded for 9 min (09:16:22-09:25:20), with
+`ndi_timing_capture_seconds = 900`. Every slot of every camera holds a frame,
+and no segment has a timestamp gap. From 09:21:58 to 09:24:40 three cameras
+fell seconds behind live (section 10). The table covers the 5.5 minutes before
+that:
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Frames sent a second, on the PC's clock | 59.993 | 59.929 | 60.000 | 59.995 | 60.002 | 59.994 |
+| Repeated frames | 0.025% | 0.12% | 0.036% | 0.020% | 0.020% | 0.025% |
+| Frames `videorate` dropped | 3 | 1 | 4 | 3 | 2 | 3 |
+
+Repeats were counted in the recorded segments, as above; frame rates come from
+the timing captures (300 s).
+
+- No clock let go, and every second was 100% spaced.
+- With cables, five of the six cameras skip almost no frames: one repeat every
+  45-85 s, against one every 12-15 s with the same cameras on Wi-Fi (session
+  076). Wi-Fi caused most of the floor measured above.
+- The 47800, whose timecode runs at a tenth of real speed, was spaced from the
+  receiver's times alone, with the same result as the others.
+- 55013 still needs about 0.12% repeats, as on Wi-Fi. Its timecode, over
+  290 s, has 189 steps of two frames; 170 of them are followed by a step of
+  zero (one late timecode, not a skip), which leaves about 19 frames really
+  skipped, one every 15 s. It is the same with its Wi-Fi off (session 078).
+- With Wi-Fi still on, 55013 pinged like Wi-Fi (about 5 ms, 4 lost), so its
+  video may have used it. 55011 and 55066 were pinged at the addresses they
+  used on Wi-Fi in session 076 and answered in about 60 ms, typical of an idle
+  Wi-Fi radio. Session 078, with their Wi-Fi off, gave the same repeats, so it
+  made no difference here.
+- 1-4 drops per camera in 5.5 minutes, as before. The timing captures from
+  this run hold the data to explain them; not analyzed yet.
+
+### Session 078: camera Wi-Fi off (2026-12-10)
+
+The same six cameras at 1080p60, with Wi-Fi turned off in 55011, 55013 and
+55066, recorded for 6 min (10:08:32-10:14:39). Every camera that answered
+pings did so in 0.5 ms. Every slot holds a frame, and no segment has a
+timestamp gap. Three feeds fell behind live twice from 10:11:28 (section 10);
+the 178 s before that:
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Repeated frames | 0.028% | 0.14% | 0.056% | 0.26% | 0.037% | 0.047% |
+
+- 55013 on a cable still repeats 0.14%. It sends 59.937 fps: by its own
+  timecode it really skips about one frame every 16 s (11 in 180 s), and about
+  100 of its timecodes come late. The skips are the camera's own.
+- 55037's 0.26% comes from its clock letting go once, at 10:09:22.
+- The rest repeat 0.03-0.06%, as in session 077.
+
+### Session 089 (2026-12-10)
+
+The same six cameras on cables, recorded for 21.7 min (12:39:03-13:00:46),
+with the app set to the A1000 for its drawing (section 10). Every slot holds a
+frame, and no segment has a timestamp gap. Outside a 2-minute episode in which
+four feeds fell behind live (section 10):
+
+| | 55011 | 55013 | 55014 | 55037 | 55066 | 47800 |
+|---|---|---|---|---|---|---|
+| Repeated frames | 0.013% | 0.011% | 0.010% | 0.011% | 0.042% | 0.052% |
+
+55013 sent 59.995 fps, with no skipped frames and no late timecodes in 450 s
+of capture, unlike sessions 077 and 078. What changed is not known.
+
+### 60 fps, not 59.94: keep `target_fps = 60`
+
+The cameras average about 59.93 fps on the PC's clock (session 076: 59.929,
+59.934, 59.926, counted as frames recorded, less repeats, plus drops). That is
+60 fps less the frames they skip. They are not 59.94 fps (60000/1001) cameras,
+the usual "60 fps" mismatch (`REPLAY_SEAM_GLITCH.md` section 8.2, item 2).
+
+`target_fps` only sets the rate the app writes: `videorate`'s caps and the
+clock's slots (`_output_fps` in `ndi_receiver.py`). NDI cannot ask a camera for
+a rate, so the camera sends the same frames at any setting. The setting decides
+how many slots each second has to fill, and so how many repeats there are.
+
+At a 60 fps output, a 59.94 camera needs a repeat every 16.7 s without fail. In
+session 076 each camera went much longer with no repeat and no drop:
+
+| | 55011 | 55013 | 55066 |
+|---|---|---|---|
+| Longest stretch with no repeat and no drop | 57 s | 43 s | 49 s |
+| Repeats a 59.94 camera would need in it | 3.4 | 2.6 | 2.9 |
+
+- The clock can take up at most a frame or two of drift: 0.75 of a slot on the
+  output grid, and video stays within about 15 ms of the receiver's times. So
+  in those stretches the cameras sent 60 frames a second.
+- The repeats come 1.5-57 s apart, not evenly, and 71 of 82 land where the
+  timecode shows a missing frame. The final run saw 42 frames skipped at once,
+  which a rate mismatch cannot do.
+- With cables (session 077), five cameras sent 59.99-60.00 fps. 55013 sent
+  59.93 fps, from frames its own timecode shows skipped, not from a 59.94
+  clock.
+
+So keep `target_fps = 60`. At 59.94, `videorate` would drop a real frame about
+every 16.7 s while a camera sends 60, and its skips would still need their
+repeats. At any fixed output rate, the repeats cannot go below the camera's own
+skips.
+
+### Wi-Fi against cables
+
+Until session 077, every live run of the frame clock had the cameras on Wi-Fi
+and the PC on wired Ethernet: session 076 by the operator's account, the final
+run by its pings. Pings to the cameras, and the longest gap between frames each
+second (median per run):
+
+| | Camera pings (median) | Pings lost | Longest gap between frames each second |
+|---|---|---|---|
+| Dec 4-5 (sessions 059-066) | 0.5 ms | 5 of about 8,000 | 56 ms |
+| Final run (2026-12-09/10), Wi-Fi | 13-16 ms | 12-17 of about 378 a run | 87-93 ms |
+| Session 076, Wi-Fi | 6.3 ms | 6 of about 675 | 72 ms |
+| Session 077, cabled cameras (55014, 55037, 47800) | 0.5 ms | 0 of about 780 | 52-60 ms |
+
+With cables the repeats fell from 0.11-0.13% to 0.02-0.04% (session 077). So
+Wi-Fi caused most of the skipped frames, and most of the floor measured on
+Wi-Fi.
+
+### Not yet checked
+
+- A full game, and unplugging and reconnecting a camera mid-game (each
+  pipeline build gets a fresh clock: 5 s of the receiver's own times).
+- Audio against picture, by ear and eye.
+- What causes the few drops, each paired with a repeat a few seconds away. The
+  timing captures from sessions 077 and 078 (`<base_data_dir>/logs/ndi_timing/`,
+  2026-12-10 09:16 and 10:08) hold the data.
+- An A/B in one sitting with `ndi_frame_spacing = false`. The "before" numbers
+  are from earlier sessions and from the captured times above.
+
+---
+
+## 10. A group of feeds falls behind live together (**open**, found 2026-12-10)
+
+### What happens
+
+With six cameras at 1080p60, a group of feeds (three, or four in session 089)
+falls behind live together, their delays matching to within tens of
+milliseconds, then catches up by delivering 65-75 frames a second. The other
+feeds stay within about 50 ms. In the live tiles the group is visibly out of
+step with the rest; in the recording it repeats and drops frames and runs
+behind the other cameras.
+
+| Session | Feeds behind | How far | Recording of those feeds | While |
+|---|---|---|---|---|
+| 060 (2026-12-04) | 1, 3, 5 | Down to about 35 fps | | Worst during an 88 s Snipping Tool screen recording |
+| 077 (09:21:58-09:24:40) | 1, 3, 5 | 2-3 s, 5 s at worst | 5.4-6.4% repeats, freezes up to 31 frames, 245-458 drops; about 2 s (up to 2.9 s) behind the other cameras | Replay use in a challenge review |
+| 078 (10:11:28-10:12:31) | 4, 5, 6 | 0.2-0.3 s | | Each replay play |
+| 078 (10:13:30-10:14:40) | 4, 5, 6 | Up to about 1 s | About 1% repeats, freezes up to 3 frames; up to 0.6 s behind the other cameras | No replay; Task Manager open around then |
+| 084 (12:01:00-12:02:40) | 2, 4, 6 | Up to 4.5 s | Up to 4 s behind the other cameras | Not known |
+| 088 (12:21:50-12:22:50) | 1, 5, 6, then 2, 3, 4 | Up to 0.5 s, then 0.36 s | | Replay plays in a challenge |
+| 089 (12:46:45-12:48:40) | 1, 2, 3, 5 | Up to 6.0 s | 6.4-7.5% repeats, freezes up to 32 frames, 101-147 drops; up to 5.4 s behind the other cameras | Replay plays; the app's own drawing load jumped (below) |
+| 093 (14:28:30-14:28:55) | 2, 5, 6 | Up to 1.2 s | | Referee window maximized, a tile zoomed and panned, replay playing (below) |
+| 093 (14:31:50-14:32:20) | all six | 0.12-0.2 s | | The same, repeated; replay itself down to 4-7 frames a second |
+
+In 078 the operator saw the live tiles go out of sync with Task Manager open
+(the operator called it Process Explorer at the time), and come back into sync
+once it was closed. Task Manager showed the
+Intel GPU at 97%, the NVIDIA A1000 at 34% and the CPU at 35%. Each feed's frame
+clock lets go many times in an episode (15-16 in 077, 9-11 in 089): it is built
+for even frame times, and these are not.
+
+### Which feeds: the streams one GPU decodes
+
+| Session | Order the feeds' video started | Feeds behind |
+|---|---|---|
+| 060 | 6, 1, 2, 3, 4, 5 | 1, 3, 5 |
+| 077 | 4, 5, 2, 1, 6, 3 | 1, 3, 5 |
+| 078 | 3, 4, 2, 5, 1, 6 | 4, 5, 6 |
+| 084 | 1, 5, 3, 6, 2, 4 | 2, 4, 6 |
+| 088 | 5, 1, 6, 2, 3, 4 | 1, 5, 6, then 2, 3, 4 |
+| 089 | 6, 5, 3, 2, 1, 4 | 1, 2, 3, 5 |
+| 093 | 6, 5, 2, 1, 3, 4 | 2, 5, 6 |
+
+The order is that of the `NDI demux pad-added ... pad='video'` lines in
+`app.log`. Which cameras fall behind changes from run to run (55037 and 47800
+were fine in 077 and behind in 078), so it is not the cameras or their
+settings. In 060, 077 and 078 the group was the 2nd, 4th and 6th to start, but
+084 and 089 break that, so the start order does not predict it. What fits every
+run is that the group is the streams decoded on one GPU (next section): three
+and three in most runs, and in 089, by the GPU loads, four on the A1000 and two
+on the Intel GPU, with the four falling behind.
+
+### GPU readings (sessions 088 and 089)
+
+Windows' `GPU Engine` performance counters give each process's use of each
+engine of each GPU, every second. They were logged during sessions 088, 089
+and 091 with `tools/gpu_engine_log.ps1` (README, "GPU engine log"), which
+reads `\GPU Engine(*)\Utilization Percentage` and names each GPU as Windows
+reports it.
+
+- The app decodes video on both GPUs: python uses both video-decode engines of
+  the Intel GPU and both of the A1000. The NDI library splits the streams.
+- From the loads, a 1080p60 stream costs about 12.5% of an Intel decode engine
+  and about 9% of an A1000 one. That fits three and three in 088 (Intel 24% +
+  13%, A1000 14% + 13%) and two and four in 089 (Intel 13% + 13%, A1000 18% +
+  18%).
+- On this PC both monitors are on the Intel GPU (motherboard outputs); the
+  A1000 drives no display. Windows draws the desktop on the Intel GPU (30-35%
+  of its drawing engine with the app running).
+
+Setting `python.exe` and `python3.14.exe` (`C:\msys64\ucrt64\bin`) to "High
+performance" in Windows Settings > System > Display > Graphics, on
+2026-12-10, moved the app's drawing to the A1000 (36-40% of its drawing
+engine, plus 6% of a copy engine for the cross-GPU copies; the app's share of
+the Intel drawing engine fell to 12-13%). It did not move the decoding, and it
+did not stop the lag (sessions 088 and 089).
+
+### What sets it off: a large referee window with a zoomed tile (session 093)
+
+Session 093 (2026-12-10, setting above in place, three and three split)
+tried one thing at a time during a replay, then together. The figure is the
+app's own share of the Intel drawing engine (the engine as a whole in
+brackets); the feeds' delays are against live.
+
+| What was on screen (session 093) | App's share of the Intel drawing engine | Feeds |
+|---|---|---|
+| Normal window, live only | 17-19% (43-58%) | 20-50 ms |
+| Normal window, replay at 1x (14:22:30-14:22:55) | 19-22% (61-66%) | about 60 ms |
+| A tile zoomed and panned, replay at 1x (14:23:15-14:23:40) | 34-39% (69-74%) | about 60 ms |
+| Slow motion, 1/6x (14:24:35-14:25:10) | 18-20% | 40-67 ms |
+| Stepping frame by frame, paused (14:25:35-14:26:05) | 18-19% | within 70 ms |
+| Referee window enlarged, live only (14:26:10-14:27:10) | 30-31% (50-57%) | within 80 ms |
+| Enlarged, replay at 1x (14:27:15-14:27:40) | 34-37% (69-77%) | 63-96 ms |
+| Maximized, replay at 1x (14:28:00-14:28:20) | 39-41% (71-80%) | 70-125 ms |
+| **Maximized, a tile zoomed and panned, replay at 1x (14:28:30-14:28:50)** | **74-78% (91-97%)**; A1000 71-82% | **2, 5 and 6 up to 1.2 s behind**; the others under 0.35 s |
+| **The same, repeated (14:31:50-14:32:15)** | **70-72% (94-99%)**; A1000 73-77% | all six 0.12-0.2 s behind |
+| Maximized on the other monitor, zoomed, replay (14:32:35-14:32:56) | 53-56% (89-92%) | 100-147 ms |
+| The same, live only (14:33:00-14:33:35) | 48-49% (64-80%) | 83-139 ms |
+
+- The app's drawing cost grows with the referee window's size and with zoom,
+  and is lower when fewer frames are shown (slow motion, stepping). Both
+  monitors are 1920x1080 at 60 Hz, so moving the window between them changes
+  nothing by itself.
+- With both a maximized window and a zoomed tile, both GPUs' drawing engines
+  fill up during a replay, and the replay itself drops to 3-7 frames a second
+  per camera (replay decoding 42-57 ms a frame, against 22-28 ms).
+- How far the live feeds fall behind varies: 1.2 s for a group the first time,
+  0.2 s for all six the second. They catch up within about 5 s of the load
+  dropping.
+
+### Session 089 (before 093): what did not set it off
+
+| Test (session 089, setting above in place) | Result |
+|---|---|
+| Replay alone (12:40:24-12:40:49, 12:46:04-12:46:40) | Nothing |
+| Task Manager alone, live view (12:42-12:44) | Nothing |
+| A window over the tiles, live view (12:54) | Nothing |
+| A window over the replay tiles, with a replay playing (12:56:36-12:57:02) | Nothing |
+| Task Manager in replay mode, with a replay playing (12:58-13:00) | Nothing |
+| Session 091 (three and three split): Task Manager covering both screens, a challenge open, then a replay for 2.5 min with Task Manager's Performance tab on the GPU page (13:29:30-13:33:56) | Nothing |
+| 12:46:45-12:49:10, Task Manager open (which tab is not known) | Below |
+
+At 12:46:45 the app's own share of the Intel drawing engine went from 13% to
+44-73% (the engine as a whole to 86-99%), and the A1000's drawing engine from
+about 40-50% to 68-83%. The four feeds on the A1000 then fell behind while
+replay played, to 6 s at 12:48:35. They caught up within 4 s of the replay
+stopping (12:48:36), although the load stayed high, and the load dropped back
+to normal the moment Task Manager closed (about 12:49:10), not when the
+challenge closed (12:49:39). So the lag needed both the extra load and a replay
+playing.
+
+Task Manager did not cause the load at 12:42 or 12:58, nor in session 091
+with it covering both screens and showing its GPU graphs through a 2.5-minute
+replay. The jump at 12:46:45 matches session 093's maximized window with a
+zoomed tile (the same app share and engine totals), and the operator confirmed
+zooming and resizing the referee window during that challenge. Task Manager
+closing at 12:49:10 was a coincidence of timing.
+
+### Cause
+
+The NDI library decodes with the Windows video decoder (`[media]
+ndi_cuda_decode = false`) and splits the streams between the PC's two GPUs.
+When one GPU is overloaded, the streams it decodes fall behind together; the
+frames queue on the receiving side, which is why they arrive faster than real
+time once it clears. The overload comes mostly from the app itself: its cost
+of putting six live tiles (and the replay) on screen grows with the referee
+window's size and with zoom (session 093). Which GPU gets overloaded depends on
+where that drawing lands: in 060-084 the Intel GPU (which also drives the
+display and, before the setting above, all the app's drawing); since the
+setting, both, with the A1000 doing the app's drawing and the Intel GPU the
+copies to the screen. Other programs on the Intel GPU (a screen recording in
+060) add to it.
+
+Where the cost comes from (from the code, not yet measured piece by piece):
+
+- During replay each referee tile's live d3d11 surface keeps running, hidden
+  behind the replay picture, at 60 fps (`VideoWidget.display_frame`: "leaves
+  the d3d11 native surface running invisibly behind it"). Zooming a tile in
+  replay also re-sizes that hidden surface (`_set_view` calls
+  `_push_native_render_rect` whatever is on show), so the GPUs draw a large
+  zoomed live picture nobody sees, while the replay itself is drawn on the CPU
+  path (`visible_source_rect`, which already crops to the visible part).
+- A zoomed live tile draws the whole zoomed picture, not just the part shown.
+  `app/ui/feed_view.py` gives the d3d11 sink a render rectangle as big as the
+  zoomed picture, which the tile's window then clips, so the sink's swapchain
+  grows with the square of the zoom: a 640x360 tile at 4x is drawn at
+  2560x1440, at 8x at 5120x2880 (seven times a 1920x1080 screen), 60 times a
+  second. It crops the frame before the sink (`native_view`, crop levels 1/2
+  and 1/4) only when that rectangle would pass `MAX_SURFACE_PIXELS`
+  (9288x5224), because level 1 (no crop) is tried first.
+- Bigger tiles (a larger or maximized referee window) mean bigger swapchains
+  for all six live tiles, even unzoomed.
+- With the app drawing on the A1000 and the monitors on the Intel GPU, each
+  presented frame is also copied to the Intel GPU, so both GPUs carry it.
+
+From the timing captures (delay = arrival at the app less the camera's
+timecode, against the same camera's first minute) and the logs:
+
+- The group's delays match to within tens of milliseconds in every 2 s,
+  including small joint bumps before the main events.
+- Not the network: pings to the cabled cameras stayed at 0.5 ms, and the
+  network adapter logged no discards or errors.
+- Not the disk: writes held at about 75 MB/s, and the recording queues stayed
+  nearly empty.
+- When it happens, replay's decoding (on the CPU, `cv2.imdecode`) slows too:
+  from 20-30 ms to 33-62 ms a frame (077, 078, 088). In 089, without the
+  extra load, it took 20-27 ms.
+
+Decoding everything on the A1000 is not an option as things stand: the CUDA
+path tops out at about 157 frames a second of 1080p (section 8), and six
+cameras at 60 fps need 360.
+
+### Next
+
+- Stop drawing what is not on show: while a tile shows replay, do not push a
+  zoomed render rectangle to its hidden live surface (send it when the tile
+  returns to live), and consider pausing the hidden live surfaces altogether
+  during replay. Mind the black-tiles-entering-replay issue (section 3) when
+  changing what runs behind the replay.
+- Make zoom cheap: crop the frame to the visible part before the sink at every
+  zoom, so a zoomed tile's swapchain stays near the tile's size. The smallest
+  change is for `native_view` to prefer the most-cropped level that still holds
+  the view (1/2 from 2x, 1/4 from 4x) instead of level 1; that keeps the
+  surface within 1-4 times the tile's area instead of up to 64 times. Then
+  repeat session 093's maximized + zoom + replay test with the GPU engines
+  logged.
+- Take the display off the Intel GPU: plug the monitors into the A1000 (needs
+  mini DisplayPort cables). Then decide whether to keep the "High performance"
+  setting.
+- Consider capping how far a feed may fall behind live (drop frames to catch
+  up), so the referee's views stay in step even when a GPU is overloaded.

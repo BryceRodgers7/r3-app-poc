@@ -410,6 +410,14 @@ class AppSettings:
     # CUDA (NVIDIA). Off by default, because that path cannot keep up with six
     # 1080p30 cameras; see `app/media/ndi_decode.py`.
     media_ndi_cuda_decode: bool = False
+    # `[media] ndi_frame_spacing`: give NDI video frames evenly spaced times
+    # instead of the receiver's coarse ones; see `app/media/frame_spacing.py`.
+    media_ndi_frame_spacing: bool = True
+    # `[media] ndi_timing_capture_seconds`: when above 0, each NDI feed writes
+    # its frames' times (receiver time, timecode, ...) for that many seconds
+    # after it connects, to `<base_data_dir>/logs/ndi_timing/`. Off (0) by
+    # default; for measuring cameras, see `app/media/frame_spacing.py`.
+    media_ndi_timing_capture_seconds: float = 0.0
     # Phase 11.C: per-branch queue policy. Defaults match what was
     # hardcoded in `pipeline_manager.py` since Phase 3.B. Preview is
     # leaky-downstream (slow preview drops the oldest); recording is
@@ -619,6 +627,30 @@ class AppSettings:
                     f"[media]: ndi_cuda_decode={raw_cuda!r} must be true or false."
                 )
             settings.media_ndi_cuda_decode = raw_cuda
+        if "ndi_timecode_spacing" in media_config:
+            # The first version of frame spacing, which used the camera's timecode.
+            raise RuntimeError(
+                "[media]: ndi_timecode_spacing is now called ndi_frame_spacing."
+            )
+        if "ndi_frame_spacing" in media_config:
+            raw_spacing = media_config["ndi_frame_spacing"]
+            if not isinstance(raw_spacing, bool):
+                raise RuntimeError(
+                    f"[media]: ndi_frame_spacing={raw_spacing!r} must be true or false."
+                )
+            settings.media_ndi_frame_spacing = raw_spacing
+        if "ndi_timing_capture_seconds" in media_config:
+            raw_capture = media_config["ndi_timing_capture_seconds"]
+            if (
+                isinstance(raw_capture, bool)
+                or not isinstance(raw_capture, (int, float))
+                or raw_capture < 0
+            ):
+                raise RuntimeError(
+                    f"[media]: ndi_timing_capture_seconds={raw_capture!r} must be "
+                    "a number of seconds, 0 or more."
+                )
+            settings.media_ndi_timing_capture_seconds = float(raw_capture)
         if "working_pixel_format" in media_config:
             settings.media_working_pixel_format = (
                 str(media_config["working_pixel_format"]).strip().upper() or "NV12"

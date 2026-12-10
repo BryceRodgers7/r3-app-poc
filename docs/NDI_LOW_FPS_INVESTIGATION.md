@@ -27,6 +27,10 @@ wired 1 Gb Ethernet to the dev PC (Intel I219-LM), GStreamer 1.28.2 on MSYS2 UCR
 > Section 6 items 3 (audio/video sync) and 5 (other NDI senders) were not
 > re-checked.
 >
+> **Update (2026-12-10):** those residual drops and repeats come from the
+> cameras' timestamps moving in 10 ms steps. Frames are now given evenly spaced
+> times by a frame clock ([`NDI_OPEN_BUGS.md`](NDI_OPEN_BUGS.md) section 9).
+>
 > This fix is unrelated to the Begin Game freeze (tracked in
 > [`NDI_OPEN_BUGS.md`](NDI_OPEN_BUGS.md)). The few percent of repeated frames
 > left here are too few to explain choppy 1x replay, which was measured

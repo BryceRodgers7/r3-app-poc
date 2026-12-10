@@ -50,6 +50,24 @@ hardware_acceleration = "auto"
 #           (docs/NDI_OPEN_BUGS.md section 8).
 ndi_cuda_decode = false
 
+# Give NDI video frames evenly spaced times.
+#   true (default) — the Zowietek cameras' own timestamps move in 10 ms steps,
+#           which at 60 fps cost about four dropped and four repeated frames
+#           every second. With this on, a frame is repeated only where the
+#           camera itself skipped one (about one in 800 on the POVZoom
+#           cameras). Frames keep their own times for the first 5 s after a
+#           camera connects. A camera whose frames come too unevenly keeps
+#           them for good; app.log says so ("frame spacing: ...").
+#   false — use the cameras' own frame times.
+# (Called ndi_timecode_spacing in a first version; that name is now refused.)
+ndi_frame_spacing = true
+
+# For measuring cameras: when above 0, each NDI feed writes its frames' times
+# (arrival, receiver time, timecode, time given) for this many seconds after it
+# connects, to <base_data_dir>/logs/ndi_timing/<feed>_<date-time>.csv.
+# 0 (default) writes nothing.
+ndi_timing_capture_seconds = 0
+
 # Pixel format the NDI ingest chain gives the preview windows and the
 # recorder.
 #   "NV12" — NDI's own YUV layout (default). No RGB conversion anywhere, so

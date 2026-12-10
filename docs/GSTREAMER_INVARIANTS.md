@@ -144,6 +144,8 @@ timestamps, or set "I have seen at least one of these" booleans.
 Anything heavier belongs on an appsink branch with its own queue, not
 in a probe.
 
+One probe also writes: the ingest probe sets the buffer's time (section 15).
+
 **Code:** `pipeline_manager.py:1055-1089` (native preview probe —
 explicit "no pixel-data work" comment), `1367-1399` (jpegenc probe —
 PTS + counter only), `1485-1496` (record-branch probe — counter +
@@ -427,6 +429,30 @@ Giving each demuxed stream its own thread is what would close that.
 
 **Code:** `pipeline_manager.py:_add_audio_record_branch_to_splitmuxsink`.
 Tests: `tests/test_audio_dynamic_wiring.py::AudioRecordQueueSizeTests`.
+
+---
+
+## 15. Re-timing a frame is only safe upstream of every tee
+
+**Rule.** `_on_ingest_frame_probe` assigns `buffer.pts` on the ingest
+`videorate`'s sink pad. Keep that probe where each buffer has a single user:
+upstream of `videorate` and of every `tee`. Change only the time; add no meta
+there and map nothing.
+
+**Why.** A Python probe holds its own reference to the buffer, so GStreamer
+counts it as not writable. Assigning the field works anyway and skips the check
+that would otherwise protect a shared buffer: past a tee, another branch would
+see its frame's time change under it. Calls that do check, such as
+`add_reference_timestamp_meta`, fail there with a GStreamer-CRITICAL.
+
+The probe reads the NDI timecode from the buffer's `ReferenceTimestampMeta`, so
+anything added between `ndisrcdemux` and `videorate` must keep that meta. If it
+is lost, frames are still spaced, but a frame the camera skipped is found some
+20 frames late, and its repeat lands there instead of at the gap.
+
+**Code:** `app/media/frame_spacing.py:FrameClock.apply`. Tests:
+`tests/test_frame_spacing.py::RealVideorateTests` (the meta survives scale and
+convert, and `videorate` sees the new time).
 
 ---
 
