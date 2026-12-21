@@ -454,12 +454,16 @@ class FakeFfmpeg:
 
     def __init__(self, *, fail_gpu: bool = False, output_seconds: float | None = None,
                  segment_seconds: float = 10.0, unreadable: tuple[str, ...] = (),
+                 flaky: dict[str, int] | None = None,
                  video_format: tuple[int, int, float] | None = (1920, 1080, 30.0)) -> None:
         self.video_format = video_format
         self.fail_gpu = fail_gpu
         self.output_seconds = output_seconds
         self.segment_seconds = segment_seconds
         self.unreadable = unreadable
+        # name -> how many probes of that segment fail before one succeeds
+        self.flaky = dict(flaky or {})
+        self.probes: dict[str, int] = {}
         self.encodes: list[list[str]] = []
         self.concat_lists: list[str] = []
 
@@ -474,14 +478,20 @@ class FakeFfmpeg:
 
     def probe(self, ffprobe, path):
         path = Path(path)
+        self.probes[path.name] = self.probes.get(path.name, 0) + 1
         if path.name in self.unreadable:
+            return None
+        if self.flaky.get(path.name, 0) > 0:
+            self.flaky[path.name] -= 1
             return None
         if path.suffix == ".mp4":
             return self.output_seconds
         return self.segment_seconds
 
     def patch(self, leak: float = 0.0):
+        # No pause before the second look at an unreadable segment: tests stay fast.
         stack = mock.patch.multiple(enc, _run=self.run, probe_duration=self.probe,
+                                    PROBE_RETRY_DELAY_SECONDS=0.0,
                                     probe_audio_leak=lambda ffprobe, segment: leak,
                                     probe_video_format=lambda ffprobe, segment: self.video_format)
         return stack
@@ -543,6 +553,52 @@ class EncodeJobTests(unittest.TestCase):
             self.assertIn("segment_00001.mkv", result.error)
             self.assertEqual(fake.encodes, [])
 
+    def test_unreadable_segment_is_probed_a_second_time_before_it_is_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            fake = FakeFfmpeg(output_seconds=20.0, unreadable=("segment_00001.mkv",))
+            with fake.patch():
+                with self.assertLogs(enc.LOGGER, level="WARNING") as logs:
+                    result = enc.encode_job(FAKE_TOOLS, self._job(tmp), (PROFILE_CPU,))
+            self.assertEqual(result.status, STATUS_FAILED)
+            self.assertIn("checked twice", result.error)
+            self.assertEqual(fake.probes["segment_00001.mkv"], 2)
+            self.assertEqual(fake.probes["segment_00000.mkv"], 1)   # a readable one is not probed again
+            self.assertTrue(any("checking again" in line for line in logs.output))
+
+    def test_segment_that_reads_on_the_second_probe_is_encoded(self) -> None:
+        # The session 036 / 097 failure: one probe of an intact segment fails, the next works.
+        with TemporaryDirectory() as tmp:
+            fake = FakeFfmpeg(output_seconds=20.0, flaky={"segment_00001.mkv": 1})
+            with fake.patch():
+                with self.assertLogs(enc.LOGGER, level="INFO") as logs:
+                    result = enc.encode_job(FAKE_TOOLS, self._job(tmp), (PROFILE_CPU,))
+            self.assertEqual(result.status, STATUS_SUCCESS)
+            self.assertEqual(len(fake.encodes), 1)
+            self.assertEqual(fake.probes["segment_00001.mkv"], 2)
+            # Success also proves the recovered segment counted toward the expected length:
+            # leaving its 10 s out would make the 20 s output fail the length check.
+            self.assertTrue(any("read on the second try" in line for line in logs.output))
+
+    def test_second_probe_waits_the_retry_delay(self) -> None:
+        with TemporaryDirectory() as tmp:
+            fake = FakeFfmpeg(output_seconds=20.0, flaky={"segment_00000.mkv": 1})
+            with fake.patch(), mock.patch.object(enc, "PROBE_RETRY_DELAY_SECONDS", 1.5), \
+                    mock.patch.object(enc.time, "sleep") as sleep:
+                result = enc.encode_job(FAKE_TOOLS, self._job(tmp), (PROFILE_CPU,))
+            self.assertEqual(result.status, STATUS_SUCCESS)
+            sleep.assert_called_once_with(1.5)
+
+    def test_all_segments_readable_means_no_pause_and_no_second_probe(self) -> None:
+        with TemporaryDirectory() as tmp:
+            fake = FakeFfmpeg(output_seconds=20.0)
+            with fake.patch(), mock.patch.object(enc, "PROBE_RETRY_DELAY_SECONDS", 1.5), \
+                    mock.patch.object(enc.time, "sleep") as sleep:
+                result = enc.encode_job(FAKE_TOOLS, self._job(tmp), (PROFILE_CPU,))
+            self.assertEqual(result.status, STATUS_SUCCESS)
+            sleep.assert_not_called()
+            self.assertEqual(fake.probes["segment_00000.mkv"], 1)
+            self.assertEqual(fake.probes["segment_00001.mkv"], 1)
+
     def test_empty_segment_is_left_out_of_the_concat_list(self) -> None:
         with TemporaryDirectory() as tmp:
             fake = FakeFfmpeg(output_seconds=20.0)
@@ -585,6 +641,37 @@ class EncodeJobTests(unittest.TestCase):
 
     def test_unreadable_format_uses_a_level_that_covers_1080p60(self) -> None:
         self.assertEqual(self._level_used(None), "4.2")
+
+
+class ProbeDurationTests(unittest.TestCase):
+    """`probe_duration` returns None on any failure and logs which kind."""
+
+    def test_a_timeout_is_logged_as_a_timeout(self) -> None:
+        timed_out = subprocess.TimeoutExpired("ffprobe", enc.PROBE_TIMEOUT_SECONDS)
+        with mock.patch.object(enc, "_run", side_effect=timed_out):
+            with self.assertLogs(enc.LOGGER, level="WARNING") as logs:
+                self.assertIsNone(enc.probe_duration("ffprobe", Path("segment_00100.mkv")))
+        self.assertIn("timed out", logs.output[0])
+        self.assertIn("segment_00100.mkv", logs.output[0])
+
+    def test_ffprobe_that_cannot_start_is_logged(self) -> None:
+        with mock.patch.object(enc, "_run", side_effect=OSError("no such file")):
+            with self.assertLogs(enc.LOGGER, level="WARNING") as logs:
+                self.assertIsNone(enc.probe_duration("ffprobe", Path("segment_00001.mkv")))
+        self.assertIn("could not run", logs.output[0])
+
+    def test_no_duration_in_the_output_is_logged_with_ffprobes_message(self) -> None:
+        result = subprocess.CompletedProcess([], 1, "", "EBML header parsing failed\n")
+        with mock.patch.object(enc, "_run", return_value=result):
+            with self.assertLogs(enc.LOGGER, level="WARNING") as logs:
+                self.assertIsNone(enc.probe_duration("ffprobe", Path("segment_00001.mkv")))
+        self.assertIn("EBML header parsing failed", logs.output[0])
+
+    def test_a_duration_is_returned_without_a_warning(self) -> None:
+        result = subprocess.CompletedProcess([], 0, "4.000000\n", "")
+        with mock.patch.object(enc, "_run", return_value=result):
+            with self.assertNoLogs(enc.LOGGER, level="WARNING"):
+                self.assertEqual(enc.probe_duration("ffprobe", Path("segment_00001.mkv")), 4.0)
 
 
 class RunJobsTests(unittest.TestCase):
@@ -804,6 +891,10 @@ class RealFfmpegTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tools = _real_tools()
+        # The damaged-segment test would otherwise wait out the second-look pause.
+        patcher = mock.patch.object(enc, "PROBE_RETRY_DELAY_SECONDS", 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _segment(self, path: Path, seconds: int, *, video_delay: float = 0.0) -> Path:
         """An MJPEG + Opus MKV like the recorder writes; `video_delay` makes an audio-only prefix."""

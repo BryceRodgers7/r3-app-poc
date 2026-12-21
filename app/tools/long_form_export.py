@@ -4,8 +4,9 @@ The encoding itself lives in `app/tools/mp4_encode.py`, a stdlib-only module
 that also runs on its own. For each `(game_subdir, feed_id)` plan item this
 module hands the item's completed segments to that engine, which:
 
-  1. Drops empty segments and refuses the run if any other segment is
-     unreadable (ffmpeg's concat demuxer would silently cut it out).
+  1. Drops empty segments and refuses the run if any other segment is still
+     unreadable after a second look (ffmpeg's concat demuxer would silently
+     cut it out).
   2. Trims the audio-only prefix games after the first start with.
   3. Encodes on the Intel iGPU + NVIDIA GPU when they work, falling back to
      the CPU per file (see `mp4_encode.plan_profiles`).

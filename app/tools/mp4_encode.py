@@ -89,6 +89,11 @@ DURATION_TOLERANCE_FRACTION = 0.005
 
 PROBE_TIMEOUT_SECONDS = 60
 PROBE_WORKERS = 8
+# A segment whose probe fails is probed once more, after this pause, before its
+# camera's export is refused. Two exports in 99 (sessions 036 and 097) were
+# refused over a segment that was intact and probed fine afterwards; each took
+# about 61 s to fail, i.e. one ffprobe call ran into PROBE_TIMEOUT_SECONDS.
+PROBE_RETRY_DELAY_SECONDS = 2.0
 
 # No -s / -r: resolution and frame rate stay as they are in the input.
 _CPU_VIDEO_ARGS = ("-c:v", "libx264", "-preset", "fast", "-crf", "23")
@@ -432,17 +437,27 @@ def plan_profiles(tools: Tools, *, gpu: bool = True, verify: bool = True) -> tup
 
 
 def probe_duration(ffprobe: str, path: Path) -> float | None:
-    """Duration in seconds, or None when the file cannot be read."""
+    """Duration in seconds, or None when the file cannot be read.
+
+    Says why in the log (a timeout, an ffprobe that would not start, or ffprobe
+    printing no duration), so a refused segment can be told apart from a slow one.
+    """
     try:
         result = _run(
             [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
             timeout=PROBE_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        LOGGER.warning("ffprobe timed out after %ds on %s", PROBE_TIMEOUT_SECONDS, path.name)
+        return None
+    except OSError as exc:
+        LOGGER.warning("ffprobe could not run on %s: %s", path.name, exc)
         return None
     try:
         return float(result.stdout.strip())
     except ValueError:
+        LOGGER.warning("ffprobe gave no duration for %s (exit %s): %s",
+                       path.name, result.returncode, result.stderr.strip()[-200:] or "no error text")
         return None
 
 
@@ -516,6 +531,29 @@ def probe_audio_leak(ffprobe: str, segment: Path) -> float:
 def _probe_durations(ffprobe: str, paths: Sequence[Path]) -> list[float | None]:
     with ThreadPoolExecutor(max_workers=max(1, min(PROBE_WORKERS, len(paths)))) as pool:
         return list(pool.map(lambda p: probe_duration(ffprobe, p), paths))
+
+
+def _probe_segment_durations(ffprobe: str, paths: Sequence[Path], label: str) -> list[float | None]:
+    """`_probe_durations`, with each segment that failed probed once more.
+
+    The second look comes after `PROBE_RETRY_DELAY_SECONDS`. A segment that is
+    really damaged fails again at once (ffprobe rejects it in milliseconds), so
+    a retry costs a damaged file only the pause; one that merely stalled the
+    first probe is read normally.
+    """
+    durations = _probe_durations(ffprobe, paths)
+    failed = [i for i, d in enumerate(durations) if d is None]
+    if not failed:
+        return durations
+    LOGGER.warning("%s: could not read %s; checking again in %.0fs", label,
+                   ", ".join(paths[i].name for i in failed), PROBE_RETRY_DELAY_SECONDS)
+    if PROBE_RETRY_DELAY_SECONDS > 0:
+        time.sleep(PROBE_RETRY_DELAY_SECONDS)
+    for i, duration in zip(failed, _probe_durations(ffprobe, [paths[i] for i in failed])):
+        if duration is not None:
+            LOGGER.info("%s: %s read on the second try", label, paths[i].name)
+            durations[i] = duration
+    return durations
 
 
 # --------------------------------------------------------------------
@@ -680,10 +718,10 @@ def encode_job(tools: Tools, job: EncodeJob, chain: Sequence[str]) -> EncodeResu
     segments = usable_segments(job.segments, job.label)
     if not segments:
         return failed("no non-empty segments to encode")
-    durations = _probe_durations(tools.ffprobe, segments)
+    durations = _probe_segment_durations(tools.ffprobe, segments, job.label)
     unreadable = [p.name for p, d in zip(segments, durations) if d is None]
     if unreadable:
-        return failed(f"unreadable segment(s) {', '.join(unreadable)}; not encoding")
+        return failed(f"unreadable segment(s) {', '.join(unreadable)} (checked twice); not encoding")
 
     leak = probe_audio_leak(tools.ffprobe, segments[0])
     if leak > 0:
